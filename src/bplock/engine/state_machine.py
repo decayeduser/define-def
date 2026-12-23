@@ -165,6 +165,13 @@ class ProtectionStateMachine:
         return max(0.0, self._cooldown_until - self._now_wall())
 
     @property
+    def guest_remaining_seconds(self) -> float | None:
+        """Remaining wall-clock time for timed guest mode, or None if indefinite/inactive."""
+        if self._state != ProtectionState.PAUSED_GUEST or self._guest_until is None:
+            return None
+        return max(0.0, self._guest_until - self._now_wall())
+
+    @property
     def challenge_attempts_remaining(self) -> int:
         """Remaining PIN attempts in an active challenge popup."""
         if self._state != ProtectionState.CHALLENGE_POPUP:
@@ -234,6 +241,23 @@ class ProtectionStateMachine:
         self._reset_transient_timers()
         self._state = ProtectionState.DRY_RUN_WATCHING
         return [NotifyLearningComplete()]
+
+    def restore_ready_state(self, live_lock_armed: bool) -> None:
+        """Restore WATCHING or DRY_RUN_WATCHING after persisted models load on startup."""
+        if self._state != ProtectionState.LEARNING:
+            return
+        self._reset_transient_timers()
+        self._state = (
+            ProtectionState.WATCHING
+            if live_lock_armed
+            else ProtectionState.DRY_RUN_WATCHING
+        )
+
+    def reset_to_learning(self) -> None:
+        """Reset protection state back to LEARNING (or UNCONFIGURED if no PIN is set)."""
+        self._reset_transient_timers()
+        has_pin = bool(self.config.pin_hash and self.config.pin_hash.strip())
+        self._state = ProtectionState.LEARNING if has_pin else ProtectionState.UNCONFIGURED
 
     def enable_live_lock(self) -> bool:
         """Arm live locking from DRY_RUN_WATCHING into WATCHING."""

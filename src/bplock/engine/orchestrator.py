@@ -3,9 +3,15 @@
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 import math
+from pathlib import Path
+import lzma
+import pickle
 import queue
+import shutil
+import struct
 import threading
 import time
+import zlib
 
 from bplock.config import AppConfig, PRESET_THRESHOLDS
 from bplock.engine.state_machine import (
@@ -24,14 +30,28 @@ from bplock.security import verify_pin
 from bplock.storage.archive import DelayedCommitBuffer, FeatureArchive
 from bplock.types import (
     DeviceKey,
+    DeviceProgress,
     DetectionResult,
+    EngineStatusSnapshot,
     FeatureWindow,
     Modality,
     ProtectionState,
     RawInputEvent,
+    SensitivityPreset,
 )
 
 _MAX_BUCKET_HISTORY = 3
+_MAX_NON_POPUP_PIN_FAILURES = 5
+_NON_POPUP_LOCKOUT_SECONDS = 30.0
+_ARMED_STATES = frozenset(
+    (
+        ProtectionState.WATCHING,
+        ProtectionState.CHALLENGE_POPUP,
+        ProtectionState.NEW_DEVICE_PROMPT,
+        ProtectionState.COOLDOWN,
+        ProtectionState.PAUSED_GUEST,
+    )
+)
 
 
 def _fuse_bucket_results(
@@ -70,6 +90,7 @@ class ProtectionOrchestrator:
         config: AppConfig,
         adapter: PlatformAdapter,
         *,
+        config_path: Path | None = None,
         registry: DetectorRegistry | None = None,
         now_wall: Callable[[], float] = time.time,
         now_monotonic: Callable[[], float] = time.monotonic,
@@ -83,6 +104,7 @@ class ProtectionOrchestrator:
 
         self.config = config
         self.adapter = adapter
+        self._config_path = Path(config_path) if config_path is not None else None
         self._registry = registry if registry is not None else default_registry()
         self._now_wall = now_wall
         self._now_monotonic = now_monotonic
@@ -114,8 +136,12 @@ class ProtectionOrchestrator:
         self._bucket_results: dict[int, dict[DeviceKey, DetectionResult]] = {}
         self._bucket_pre_streaks: dict[int, tuple[int, int]] = {}
         self._last_scored_bucket: int | None = None
+        self._last_result: DetectionResult | None = None
+        self._pin_failures = 0
+        self._pin_lockout_until: float | None = None
         self._running = False
         self._closed = False
+        self._load_persisted_detectors()
 
     @property
     def state(self) -> ProtectionState:
@@ -167,11 +193,74 @@ class ProtectionOrchestrator:
             except queue.Empty:
                 break
 
+    def _save_config_if_configured(self) -> None:
+        if self._config_path is not None:
+            self.config.save(self._config_path)
+
+    def _models_root(self) -> Path:
+        return self.config.data_dir / "models" / self.config.engine_id
+
+    def _model_dir(self, key: DeviceKey) -> Path:
+        return self._models_root() / f"{key.modality.value}_{key.device_id}"
+
+    def _load_persisted_detectors(self) -> None:
+        if not (self.config.pin_hash and self.config.pin_hash.strip()):
+            return
+        has_pointer = False
+        has_keyboard = False
+        for key in sorted(self._approved_devices):
+            model_dir = self._model_dir(key)
+            if not model_dir.is_dir():
+                continue
+            try:
+                prototype = self._registry.create(
+                    self.config.engine_id,
+                    modality=key.modality,
+                    device_id=key.device_id,
+                )
+            except KeyError:
+                continue
+            try:
+                detector = type(prototype).load(model_dir)
+            except (
+                OSError,
+                ValueError,
+                LookupError,
+                EOFError,
+                TypeError,
+                ImportError,
+                AttributeError,
+                pickle.UnpicklingError,
+                struct.error,
+                lzma.LZMAError,
+                zlib.error,
+            ):
+                # Ignore corrupt or incompatible artifacts so startup falls back safely.
+                continue
+            if (
+                detector.modality != key.modality
+                or detector.device_id != key.device_id
+                or getattr(detector, "engine_id", self.config.engine_id) != self.config.engine_id
+            ):
+                continue
+            self._detectors[key] = detector
+            if key.modality == Modality.POINTER:
+                has_pointer = True
+            elif key.modality == Modality.KEYBOARD:
+                has_keyboard = True
+
+        if has_pointer and has_keyboard:
+            self.state_machine.restore_ready_state(self.config.live_lock_armed)
+        elif self.config.live_lock_armed:
+            self.config.live_lock_armed = False
+            self._save_config_if_configured()
+
     def _clear_transient_buffers(self) -> None:
         self.extractor.clear()
         self._bucket_results.clear()
         self._bucket_pre_streaks.clear()
         self._last_scored_bucket = None
+        self._last_result = None
 
     def _prune_bucket_history(self, current_bucket: int) -> None:
         min_keep = current_bucket - (_MAX_BUCKET_HISTORY - 1)
@@ -194,6 +283,7 @@ class ProtectionOrchestrator:
             device_id=key.device_id,
         )
         detector.fit(train_windows, val_windows)
+        detector.save(self._model_dir(key))
         self._detectors[key] = detector
 
     def _check_learning_readiness(self) -> list[EngineAction]:
@@ -309,6 +399,7 @@ class ProtectionOrchestrator:
             self.state_machine.restore_streaks(self._bucket_pre_streaks[bucket])
 
         self._last_scored_bucket = bucket
+        self._last_result = fused_result
         thresholds = PRESET_THRESHOLDS[self.config.sensitivity]
         group_actions = self.state_machine.on_window_scored(
             fused_result,
@@ -473,6 +564,7 @@ class ProtectionOrchestrator:
         """Configure the owner's hashed PIN and transition UNCONFIGURED to LEARNING."""
         with self._lock:
             self.state_machine.configure_pin(pin_hash)
+            self._save_config_if_configured()
 
     def enable_live_lock(self) -> bool:
         """Arm live locking from DRY_RUN_WATCHING."""
@@ -480,12 +572,110 @@ class ProtectionOrchestrator:
             enabled = self.state_machine.enable_live_lock()
             if enabled:
                 self._clear_transient_buffers()
+                self.config.live_lock_armed = True
+                self._save_config_if_configured()
             return enabled
 
     def _verify_owner_pin(self, pin: str | None) -> bool:
         if not isinstance(pin, str) or not self.config.pin_hash:
             return False
         return verify_pin(pin, self.config.pin_hash)
+
+    def verify_owner_pin(self, pin: str) -> tuple[bool, float]:
+        """Verify owner PIN for non-popup actions with a 30s lockout after 5 failures."""
+        with self._lock:
+            if not self.config.pin_hash:
+                return (False, 0.0)
+            now = self._now_wall()
+            if self._pin_lockout_until is not None:
+                remaining = self._pin_lockout_until - now
+                if remaining > 0.0:
+                    return (False, remaining)
+                self._pin_lockout_until = None
+
+            if self._verify_owner_pin(pin):
+                self._pin_failures = 0
+                self._pin_lockout_until = None
+                return (True, 0.0)
+
+            self._pin_failures += 1
+            if self._pin_failures >= _MAX_NON_POPUP_PIN_FAILURES:
+                self._pin_lockout_until = now + _NON_POPUP_LOCKOUT_SECONDS
+                return (False, _NON_POPUP_LOCKOUT_SECONDS)
+            return (False, 0.0)
+
+    def get_status_snapshot(self) -> EngineStatusSnapshot:
+        """Return an immutable point-in-time status snapshot for UI display."""
+        with self._lock:
+            devices = tuple(
+                DeviceProgress(
+                    device_key=DeviceKey(rec.modality, rec.device_id),
+                    device_class=rec.device_class,
+                    approved=rec.approved,
+                    window_count=self.archive.count_windows(
+                        DeviceKey(rec.modality, rec.device_id)
+                    ),
+                    fast_ml_target=self.config.fast_ml_min_windows,
+                    deep_nn_target=self.config.deep_nn_min_windows,
+                    model_fitted=DeviceKey(rec.modality, rec.device_id) in self._detectors,
+                )
+                for rec in self.archive.list_devices()
+            )
+            last = self._last_result
+            return EngineStatusSnapshot(
+                state=self.state_machine.state,
+                engine_id=self.config.engine_id,
+                sensitivity=self.config.sensitivity,
+                cooldown_remaining_seconds=self.state_machine.cooldown_remaining_seconds,
+                guest_remaining_seconds=self.state_machine.guest_remaining_seconds,
+                last_score=None if last is None else last.score,
+                last_modality=None if last is None else last.modality,
+                last_device_id=None if last is None else last.device_id,
+                devices=devices,
+            )
+
+    def set_sensitivity(self, preset: SensitivityPreset, pin: str | None = None) -> bool:
+        """Update detection sensitivity; requires the owner's PIN while in armed states."""
+        with self._lock:
+            if self.state_machine.state in _ARMED_STATES:
+                if pin is None or not self.verify_owner_pin(pin)[0]:
+                    return False
+            self.config.sensitivity = preset
+            self._save_config_if_configured()
+            return True
+
+    def retrain_all(self, pin: str) -> bool:
+        """Refit and persist detectors for all approved devices meeting minimum windows."""
+        with self._lock:
+            if not self.verify_owner_pin(pin)[0]:
+                return False
+            for rec in self.archive.list_devices():
+                if not rec.approved:
+                    continue
+                key = DeviceKey(rec.modality, rec.device_id)
+                if self.archive.count_windows(key) >= self.config.fast_ml_min_windows:
+                    self._fit_device_detector(key)
+            self._clear_transient_buffers()
+            return True
+
+    def wipe_all_data(self, pin: str) -> bool:
+        """Wipe archived features, saved models, in-memory state, and disarm back to LEARNING."""
+        with self._lock:
+            if not self.verify_owner_pin(pin)[0]:
+                return False
+            self.archive.wipe()
+            models_dir = self.config.data_dir / "models"
+            if models_dir.exists():
+                shutil.rmtree(models_dir)
+            self._detectors.clear()
+            self._approved_devices.clear()
+            self.commit_buffer.discard_all()
+            self._drain_and_drop_queue()
+            self._clear_transient_buffers()
+            self.config.live_lock_armed = False
+            self.state_machine.reset_to_learning()
+            self._save_config_if_configured()
+            return True
 
     def submit_challenge_pin(self, pin: str) -> list[EngineAction]:
         """Verify and submit a PIN against an active CHALLENGE_POPUP."""
@@ -520,7 +710,7 @@ class ProtectionOrchestrator:
     ) -> list[EngineAction]:
         """Enter PIN-verified Guest/Pause mode for duration_seconds (or indefinitely if None)."""
         with self._lock:
-            verified = self._verify_owner_pin(pin)
+            verified = self.verify_owner_pin(pin)[0]
             actions = self.state_machine.pause_guest(
                 duration_seconds=duration_seconds,
                 pin_verified=verified,
@@ -530,7 +720,7 @@ class ProtectionOrchestrator:
     def resume_from_guest(self, pin: str) -> list[EngineAction]:
         """Exit Guest/Pause mode back to WATCHING after PIN verification."""
         with self._lock:
-            verified = self._verify_owner_pin(pin)
+            verified = self.verify_owner_pin(pin)[0]
             actions = self.state_machine.resume_from_guest(pin_verified=verified)
         return self._dispatch_actions(actions)
 
@@ -538,8 +728,16 @@ class ProtectionOrchestrator:
         """Toggle Dry-Run mode; disarming back to Dry-Run requires the owner's PIN."""
         with self._lock:
             prev_state = self.state_machine.state
-            verified = self._verify_owner_pin(pin) if enabled else False
+            verified = (
+                pin is not None and self.verify_owner_pin(pin)[0]
+                if enabled and prev_state in _ARMED_STATES
+                else False
+            )
             changed = self.state_machine.set_dry_run(enabled, pin_verified=verified)
             if changed and self.state_machine.state != prev_state:
                 self._clear_transient_buffers()
+                self.config.live_lock_armed = (
+                    self.state_machine.state == ProtectionState.WATCHING
+                )
+                self._save_config_if_configured()
             return changed

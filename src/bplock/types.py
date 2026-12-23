@@ -114,3 +114,31 @@ class SensitivityThresholds:
     t_safe: float
     t_warn: float
     t_lock: float
+
+
+@dataclass(frozen=True)
+class DeviceProgress:
+    """Per-device enrollment progress and detector fit status."""
+
+    device_key: DeviceKey
+    device_class: DeviceClass
+    approved: bool
+    window_count: int
+    fast_ml_target: int
+    deep_nn_target: int
+    model_fitted: bool
+
+
+@dataclass(frozen=True)
+class EngineStatusSnapshot:
+    """Immutable point-in-time status snapshot for desktop UI display."""
+
+    state: ProtectionState
+    engine_id: str
+    sensitivity: SensitivityPreset
+    cooldown_remaining_seconds: float
+    guest_remaining_seconds: float | None
+    last_score: float | None
+    last_modality: Modality | None
+    last_device_id: str | None
+    devices: tuple[DeviceProgress, ...]

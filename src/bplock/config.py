@@ -63,6 +63,7 @@ class AppConfig:
     deep_nn_min_windows: int = 400
     window_seconds: float = 15.0
     idle_gap_cap_seconds: float = 5.0
+    live_lock_armed: bool = False
 
     def save(self, path: Path) -> None:
         """Persist configuration atomically as JSON with owner-only permissions on POSIX."""
@@ -133,4 +134,5 @@ class AppConfig:
             deep_nn_min_windows=int(raw.get("deep_nn_min_windows", 400)),
             window_seconds=float(raw.get("window_seconds", 15.0)),
             idle_gap_cap_seconds=float(raw.get("idle_gap_cap_seconds", 5.0)),
+            live_lock_armed=bool(raw.get("live_lock_armed", False)),
         )
