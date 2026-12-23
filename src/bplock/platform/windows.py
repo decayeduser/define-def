@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 import ctypes
+import logging
 import queue
 import secrets
 import threading
@@ -10,6 +11,8 @@ import time
 from bplock.platform.base import ScreenLockError, enqueue_event_nowait
 from bplock.security import hash_device_id
 from bplock.types import DeviceClass, EventKind, KeyClass, Modality, RawInputEvent
+
+_logger = logging.getLogger(__name__)
 
 # Win32 constants (all ctypes.windll / ctypes.wintypes access stays lazy inside methods).
 _HWND_MESSAGE = -3
@@ -63,7 +66,14 @@ _MOUSE_KEYWORDS = ("mouse", "trackball", "trackpoint", "pointer")
 
 # Win32 LLP64-compatible struct layouts using fixed-width ctypes types so they import cleanly
 # and validate identically on both Linux x86_64 CI and Windows x64/x86.
-_WNDPROC = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_ssize_t)
+_WNDPROC_FACTORY = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+_WNDPROC = _WNDPROC_FACTORY(
+    ctypes.c_ssize_t,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_size_t,
+    ctypes.c_ssize_t,
+)
 
 
 class RAWINPUTHEADER(ctypes.Structure):
@@ -354,11 +364,17 @@ class WindowsRawInputCapture:
         self._hwnd_lock = threading.Lock()
         self._hwnd: int | None = None
         self._ready_event = threading.Event()
-        self._start_error: BaseException | None = None
+        self._start_error: Exception | None = None
+        self._last_error: Exception | None = None
         self._thread: threading.Thread | None = None
         self._event_queue: queue.Queue[RawInputEvent] | None = None
         self._wndproc_ref = None
         self._user32 = None
+
+    @property
+    def last_error(self) -> Exception | None:
+        """Return the last exception captured inside the background Win32 loop, if any."""
+        return self._last_error
 
     def start(self, event_queue: queue.Queue[RawInputEvent]) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -376,6 +392,7 @@ class WindowsRawInputCapture:
         self._event_queue = event_queue
         self._ready_event.clear()
         self._start_error = None
+        self._last_error = None
 
         self._thread = threading.Thread(
             target=self._run_loop,
@@ -519,7 +536,9 @@ class WindowsRawInputCapture:
             if not hwnd:
                 raise RuntimeError("CreateWindowExW(HWND_MESSAGE) failed")
 
-            devices = (RAWINPUTDEVICE * 3)()
+            # Register mouse and keyboard only in v1; skip (0x0D, 0x05) RIM_TYPEHID until
+            # HID report-descriptor decoding is implemented.
+            devices = (RAWINPUTDEVICE * 2)()
             devices[0] = RAWINPUTDEVICE(
                 _HID_USAGE_PAGE_GENERIC,
                 _HID_USAGE_GENERIC_MOUSE,
@@ -527,18 +546,12 @@ class WindowsRawInputCapture:
                 hwnd,
             )
             devices[1] = RAWINPUTDEVICE(
-                _HID_USAGE_PAGE_DIGITIZER,
-                _HID_USAGE_DIGITIZER_TOUCHPAD,
-                _RIDEV_INPUTSINK,
-                hwnd,
-            )
-            devices[2] = RAWINPUTDEVICE(
                 _HID_USAGE_PAGE_GENERIC,
                 _HID_USAGE_GENERIC_KEYBOARD,
                 _RIDEV_INPUTSINK,
                 hwnd,
             )
-            if not user32.RegisterRawInputDevices(devices, 3, ctypes.sizeof(RAWINPUTDEVICE)):
+            if not user32.RegisterRawInputDevices(devices, 2, ctypes.sizeof(RAWINPUTDEVICE)):
                 raise RuntimeError("RegisterRawInputDevices failed")
 
             with self._hwnd_lock:
@@ -549,10 +562,13 @@ class WindowsRawInputCapture:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
-        except BaseException as exc:
+        except Exception as exc:
+            self._last_error = exc
             if not self._ready_event.is_set():
                 self._start_error = exc
                 self._ready_event.set()
+            else:
+                _logger.exception("Windows Raw Input capture loop failed")
         finally:
             with self._hwnd_lock:
                 self._hwnd = None

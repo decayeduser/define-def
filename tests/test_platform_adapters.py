@@ -14,6 +14,7 @@ from bplock.platform.base import (
 )
 from bplock.platform.factory import create_platform_adapter
 from bplock.platform.linux_x11 import (
+    LinuxX11InputCapture,
     LinuxX11ScreenLocker,
     XEvent,
     XGenericEventCookie,
@@ -21,6 +22,17 @@ from bplock.platform.linux_x11 import (
     XIEventMask,
     XIRawEvent,
     XIValuatorState,
+    _XI_ALL_DEVICES,
+    _XI_ALL_MASTER_DEVICES,
+    _XI_HIERARCHY_CHANGED,
+    _XI_KEY_REPEAT,
+    _XI_RAW_BUTTON_PRESS,
+    _XI_RAW_BUTTON_RELEASE,
+    _XI_RAW_KEY_PRESS,
+    _XI_RAW_KEY_RELEASE,
+    _XI_RAW_MOTION,
+    _extract_xy_deltas,
+    _select_xi_events,
     classify_x11_device,
     classify_x11_keysym,
 )
@@ -33,7 +45,20 @@ from bplock.platform.windows import (
     RAWMOUSE,
     RID_DEVICE_INFO,
     WNDCLASSEXW,
+    WindowsRawInputCapture,
     WindowsScreenLocker,
+    _HID_USAGE_DIGITIZER_TOUCHPAD,
+    _HID_USAGE_GENERIC_KEYBOARD,
+    _HID_USAGE_GENERIC_MOUSE,
+    _HID_USAGE_PAGE_DIGITIZER,
+    _HID_USAGE_PAGE_GENERIC,
+    _MOUSE_MOVE_ABSOLUTE,
+    _RIDI_DEVICEINFO,
+    _RIDI_DEVICENAME,
+    _RI_KEY_BREAK,
+    _RI_MOUSE_WHEEL,
+    _RIM_TYPEKEYBOARD,
+    _RIM_TYPEMOUSE,
     classify_win32_device,
     classify_win32_vk,
 )
@@ -276,3 +301,351 @@ def test_cli_record_persists_windows_and_prints_counts(tmp_path: Path, monkeypat
         assert isinstance(devices, list)
     finally:
         archive.close()
+
+
+def _mask_has_event(mask_entry: XIEventMask, evtype: int) -> bool:
+    byte_idx = evtype >> 3
+    if byte_idx >= mask_entry.mask_len:
+        return False
+    return bool(mask_entry.mask[byte_idx] & (1 << (evtype & 7)))
+
+
+def test_linux_xi_select_events_uses_separate_hierarchy_and_raw_masks():
+    captured = {}
+
+    class FakeXi:
+        def __init__(self, rc: int = 0):
+            self.rc = rc
+
+        def XISelectEvents(self, display, root, masks, num_masks):
+            captured["display"] = display
+            captured["root"] = root
+            captured["num_masks"] = num_masks
+            captured["items"] = [
+                (
+                    masks[i].deviceid,
+                    [
+                        ev
+                        for ev in (
+                            _XI_HIERARCHY_CHANGED,
+                            _XI_RAW_KEY_PRESS,
+                            _XI_RAW_KEY_RELEASE,
+                            _XI_RAW_BUTTON_PRESS,
+                            _XI_RAW_BUTTON_RELEASE,
+                            _XI_RAW_MOTION,
+                        )
+                        if _mask_has_event(masks[i], ev)
+                    ],
+                )
+                for i in range(num_masks)
+            ]
+            return self.rc
+
+    _select_xi_events(FakeXi(rc=0), 11, 22)
+    assert captured["display"] == 11
+    assert captured["root"] == 22
+    assert captured["num_masks"] == 2
+    assert captured["items"] == [
+        (_XI_ALL_DEVICES, [_XI_HIERARCHY_CHANGED]),
+        (
+            _XI_ALL_MASTER_DEVICES,
+            [
+                _XI_RAW_KEY_PRESS,
+                _XI_RAW_KEY_RELEASE,
+                _XI_RAW_BUTTON_PRESS,
+                _XI_RAW_BUTTON_RELEASE,
+                _XI_RAW_MOTION,
+            ],
+        ),
+    ]
+
+    with pytest.raises(RuntimeError):
+        _select_xi_events(FakeXi(rc=1), 11, 22)
+
+
+def test_linux_extract_xy_deltas_and_handle_raw_event():
+    # X+Y from raw_values
+    mask_xy = (ctypes.c_ubyte * 1)(0x03)
+    raw_xy = (ctypes.c_double * 2)(3.5, -2.0)
+    ev_xy = XIRawEvent()
+    ev_xy.valuators = XIValuatorState(1, ctypes.cast(mask_xy, ctypes.POINTER(ctypes.c_ubyte)), None)
+    ev_xy.raw_values = ctypes.cast(raw_xy, ctypes.POINTER(ctypes.c_double))
+    assert _extract_xy_deltas(ev_xy) == (3.5, -2.0)
+
+    # Y-only (bit 0 unset, bit 1 set) reads values[0] fallback when raw_values is null
+    mask_y = (ctypes.c_ubyte * 1)(0x02)
+    vals_y = (ctypes.c_double * 1)(7.25)
+    ev_y = XIRawEvent()
+    ev_y.valuators = XIValuatorState(
+        1,
+        ctypes.cast(mask_y, ctypes.POINTER(ctypes.c_ubyte)),
+        ctypes.cast(vals_y, ctypes.POINTER(ctypes.c_double)),
+    )
+    assert _extract_xy_deltas(ev_y) == (0.0, 7.25)
+
+    # Neither X nor Y set, NaN, and (0.0, 0.0) are dropped
+    mask_scroll = (ctypes.c_ubyte * 1)(0x04)
+    ev_scroll = XIRawEvent()
+    ev_scroll.valuators = XIValuatorState(
+        1,
+        ctypes.cast(mask_scroll, ctypes.POINTER(ctypes.c_ubyte)),
+        ctypes.cast(vals_y, ctypes.POINTER(ctypes.c_double)),
+    )
+    assert _extract_xy_deltas(ev_scroll) is None
+
+    raw_nan = (ctypes.c_double * 2)(float("nan"), 1.0)
+    ev_nan = XIRawEvent()
+    ev_nan.valuators = XIValuatorState(1, ctypes.cast(mask_xy, ctypes.POINTER(ctypes.c_ubyte)), None)
+    ev_nan.raw_values = ctypes.cast(raw_nan, ctypes.POINTER(ctypes.c_double))
+    assert _extract_xy_deltas(ev_nan) is None
+
+    raw_zero = (ctypes.c_double * 2)(0.0, 0.0)
+    ev_zero = XIRawEvent()
+    ev_zero.valuators = XIValuatorState(1, ctypes.cast(mask_xy, ctypes.POINTER(ctypes.c_ubyte)), None)
+    ev_zero.raw_values = ctypes.cast(raw_zero, ctypes.POINTER(ctypes.c_double))
+    assert _extract_xy_deltas(ev_zero) is None
+
+    # End-to-end _handle_raw_event parsing
+    capture = LinuxX11InputCapture("salt")
+    capture._session_xor = 0x55AA
+    q: queue.Queue[RawInputEvent] = queue.Queue()
+    device_map = {
+        7: ("kbhash", DeviceClass.KEYBOARD),
+        9: ("mhash", DeviceClass.MOUSE),
+    }
+
+    class FakeX11:
+        def __init__(self, keysym_map: dict[int, int]):
+            self.keysym_map = keysym_map
+
+        def XkbKeycodeToKeysym(self, _display, keycode, _group, _level):
+            return self.keysym_map.get(keycode, 0)
+
+    fake_x11 = FakeX11({38: 0x0061, 50: 0xFFE1})  # 'a', XK_Shift_L
+
+    def dispatch(raw_ev: XIRawEvent, evtype: int) -> None:
+        cookie = XGenericEventCookie(evtype=evtype, data=ctypes.addressof(raw_ev))
+        capture._handle_raw_event(fake_x11, 1, device_map, q, cookie)
+
+    dispatch(XIRawEvent(sourceid=7, detail=38, flags=0), _XI_RAW_KEY_PRESS)
+    dispatch(XIRawEvent(sourceid=7, detail=38, flags=_XI_KEY_REPEAT), _XI_RAW_KEY_PRESS)
+    dispatch(XIRawEvent(sourceid=7, detail=50, flags=0), _XI_RAW_KEY_RELEASE)
+
+    ev_xy.sourceid = 9
+    dispatch(ev_xy, _XI_RAW_MOTION)
+    dispatch(XIRawEvent(sourceid=9, detail=4), _XI_RAW_BUTTON_PRESS)
+    dispatch(XIRawEvent(sourceid=9, detail=4), _XI_RAW_BUTTON_RELEASE)  # wheel release ignored
+    dispatch(XIRawEvent(sourceid=9, detail=5), _XI_RAW_BUTTON_PRESS)
+    dispatch(XIRawEvent(sourceid=9, detail=1), _XI_RAW_BUTTON_PRESS)
+    dispatch(XIRawEvent(sourceid=9, detail=1), _XI_RAW_BUTTON_RELEASE)
+
+    events = []
+    while not q.empty():
+        events.append(q.get_nowait())
+
+    assert len(events) == 7
+    assert (events[0].kind, events[0].key_class, events[0].ephemeral_key_token) == (
+        EventKind.KEY_DOWN,
+        KeyClass.CHARACTER,
+        38 ^ 0x55AA,
+    )
+    assert (events[1].kind, events[1].key_class, events[1].ephemeral_key_token) == (
+        EventKind.KEY_UP,
+        KeyClass.MODIFIER,
+        50 ^ 0x55AA,
+    )
+    assert (events[2].kind, events[2].device_id, events[2].dx, events[2].dy) == (
+        EventKind.POINTER_MOVE,
+        "mhash",
+        3.5,
+        -2.0,
+    )
+    assert (events[3].kind, events[3].scroll_delta) == (EventKind.SCROLL, 1.0)
+    assert (events[4].kind, events[4].scroll_delta) == (EventKind.SCROLL, -1.0)
+    assert (events[5].kind, events[5].button) == (EventKind.BUTTON_DOWN, 1)
+    assert (events[6].kind, events[6].button) == (EventKind.BUTTON_UP, 1)
+
+
+def test_windows_handle_wm_input_keyboard_absolute_move_and_wheel():
+    capture = WindowsRawInputCapture("salt")
+    capture._session_xor = 0x13579
+    q: queue.Queue[RawInputEvent] = queue.Queue()
+    capture._event_queue = q
+    device_cache: dict[int, tuple[str, DeviceClass]] = {}
+    last_abs_pos: dict[str, tuple[int, int]] = {}
+    current = {"raw": None}
+
+    class FakeUser32:
+        def GetRawInputData(self, _hraw, _cmd, buf, size_ptr, _header_size):
+            raw = current["raw"]
+            sz = ctypes.sizeof(RAWINPUT)
+            if buf is None:
+                size_ptr._obj.value = sz
+                return 0
+            ctypes.memmove(buf, ctypes.byref(raw), sz)
+            size_ptr._obj.value = sz
+            return sz
+
+        def GetRawInputDeviceInfoW(self, _hdev, cmd, buf, size_ptr):
+            if cmd == _RIDI_DEVICEINFO:
+                info = RID_DEVICE_INFO()
+                info.cbSize = ctypes.sizeof(RID_DEVICE_INFO)
+                info.dwType = _RIM_TYPEMOUSE
+                ctypes.memmove(buf, ctypes.byref(info), ctypes.sizeof(RID_DEVICE_INFO))
+                return ctypes.sizeof(RID_DEVICE_INFO)
+            if cmd == _RIDI_DEVICENAME:
+                name = r"\\?\HID#VID_046D&PID_C08B"
+                if buf is None:
+                    size_ptr._obj.value = len(name) + 1
+                    return 0
+                buf.value = name
+                return len(name) + 1
+            return 0xFFFFFFFF
+
+    fake_user32 = FakeUser32()
+
+    def send(raw: RAWINPUT) -> None:
+        current["raw"] = raw
+        capture._handle_wm_input(fake_user32, device_cache, last_abs_pos, 999)
+
+    # Keyboard key down (VK_SHIFT) + key up (RI_KEY_BREAK, 'A')
+    kbd_down = RAWINPUT()
+    kbd_down.header = RAWINPUTHEADER(_RIM_TYPEKEYBOARD, ctypes.sizeof(RAWINPUT), 10, 0)
+    kbd_down.data.keyboard = RAWKEYBOARD(MakeCode=0x2A, Flags=0, Reserved=0, VKey=0x10, Message=0x0100, ExtraInformation=0)
+    send(kbd_down)
+
+    kbd_up = RAWINPUT()
+    kbd_up.header = RAWINPUTHEADER(_RIM_TYPEKEYBOARD, ctypes.sizeof(RAWINPUT), 10, 0)
+    kbd_up.data.keyboard = RAWKEYBOARD(
+        MakeCode=0x1E, Flags=_RI_KEY_BREAK, Reserved=0, VKey=0x41, Message=0x0101, ExtraInformation=0
+    )
+    send(kbd_up)
+
+    # Absolute pointer move: first seeds position (no event), second emits delta
+    m_abs1 = RAWINPUT()
+    m_abs1.header = RAWINPUTHEADER(_RIM_TYPEMOUSE, ctypes.sizeof(RAWINPUT), 20, 0)
+    m_abs1.data.mouse.usFlags = _MOUSE_MOVE_ABSOLUTE
+    m_abs1.data.mouse.lLastX = 1000
+    m_abs1.data.mouse.lLastY = 2000
+    send(m_abs1)
+
+    m_abs2 = RAWINPUT()
+    m_abs2.header = RAWINPUTHEADER(_RIM_TYPEMOUSE, ctypes.sizeof(RAWINPUT), 20, 0)
+    m_abs2.data.mouse.usFlags = _MOUSE_MOVE_ABSOLUTE
+    m_abs2.data.mouse.lLastX = 1125
+    m_abs2.data.mouse.lLastY = 1950
+    send(m_abs2)
+
+    # Mouse wheel (-120 encoded as uint16 65416) + left button down
+    m_wheel = RAWINPUT()
+    m_wheel.header = RAWINPUTHEADER(_RIM_TYPEMOUSE, ctypes.sizeof(RAWINPUT), 20, 0)
+    m_wheel.data.mouse.buttons.b.usButtonFlags = _RI_MOUSE_WHEEL | 0x0001
+    m_wheel.data.mouse.buttons.b.usButtonData = ctypes.c_uint16(-120).value
+    send(m_wheel)
+
+    events = []
+    while not q.empty():
+        events.append(q.get_nowait())
+
+    assert len(events) == 5
+    assert (events[0].kind, events[0].device_class, events[0].key_class) == (
+        EventKind.KEY_DOWN,
+        DeviceClass.KEYBOARD,
+        KeyClass.MODIFIER,
+    )
+    assert events[0].ephemeral_key_token == ((0x10 << 16) | (0x2A << 1) | 0) ^ 0x13579
+    assert (events[1].kind, events[1].key_class) == (EventKind.KEY_UP, KeyClass.CHARACTER)
+    assert (events[2].kind, events[2].device_class, events[2].dx, events[2].dy) == (
+        EventKind.POINTER_MOVE,
+        DeviceClass.MOUSE,
+        125.0,
+        -50.0,
+    )
+    assert (events[3].kind, events[3].button) == (EventKind.BUTTON_DOWN, 1)
+    assert (events[4].kind, events[4].scroll_delta) == (EventKind.SCROLL, -1.0)
+
+
+def test_windows_run_loop_skips_hid_touchpad_registration_and_records_post_start_error(caplog):
+    registered = []
+
+    class FakeKernel32:
+        def GetModuleHandleW(self, _name):
+            return 1
+
+    class FakeUser32:
+        def RegisterClassExW(self, _wc):
+            return 1
+
+        def CreateWindowExW(self, *_args):
+            return 42
+
+        def RegisterRawInputDevices(self, devices, count, _size):
+            for i in range(count):
+                registered.append((devices[i].usUsagePage, devices[i].usUsage))
+            return 1
+
+        def GetMessageW(self, *_args):
+            raise RuntimeError("win32 loop boom")
+
+        def DestroyWindow(self, _hwnd):
+            return 1
+
+        def UnregisterClassW(self, _name, _hinst):
+            return 1
+
+    capture = WindowsRawInputCapture("salt")
+    with caplog.at_level("ERROR"):
+        capture._run_loop(FakeUser32(), FakeKernel32())
+
+    assert registered == [
+        (_HID_USAGE_PAGE_GENERIC, _HID_USAGE_GENERIC_MOUSE),
+        (_HID_USAGE_PAGE_GENERIC, _HID_USAGE_GENERIC_KEYBOARD),
+    ]
+    assert (_HID_USAGE_PAGE_DIGITIZER, _HID_USAGE_DIGITIZER_TOUCHPAD) not in registered
+    assert isinstance(capture.last_error, RuntimeError)
+    assert "win32 loop boom" in str(capture.last_error)
+    assert "Windows Raw Input capture loop failed" in caplog.text
+
+
+def test_linux_run_loop_records_and_logs_post_start_error(caplog):
+    class FakeX11:
+        def XOpenDisplay(self, _name):
+            return 1
+
+        def XQueryExtension(self, _d, _n, opcode_ptr, _e, _err):
+            opcode_ptr._obj.value = 131
+            return 1
+
+        def XDefaultRootWindow(self, _d):
+            return 100
+
+        def XSync(self, _d, _discard):
+            return 0
+
+        def XConnectionNumber(self, _d):
+            return 5
+
+        def XPending(self, _d):
+            raise RuntimeError("x11 loop boom")
+
+        def XCloseDisplay(self, _d):
+            return 0
+
+    class FakeXi:
+        def XIQueryVersion(self, _d, _maj, _min):
+            return 0
+
+        def XISelectEvents(self, _d, _r, _masks, _count):
+            return 0
+
+        def XIQueryDevice(self, _d, _id, count_ptr):
+            count_ptr._obj.value = 0
+            return None
+
+    capture = LinuxX11InputCapture("salt")
+    with caplog.at_level("ERROR"):
+        capture._run_loop(FakeX11(), FakeXi())
+
+    assert isinstance(capture.last_error, RuntimeError)
+    assert "x11 loop boom" in str(capture.last_error)
+    assert "Linux XInput2 capture loop failed" in caplog.text

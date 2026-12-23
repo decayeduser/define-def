@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 import ctypes
+import logging
 import math
 import queue
 import secrets
@@ -13,6 +14,8 @@ import time
 from bplock.platform.base import ScreenLockError, enqueue_event_nowait
 from bplock.security import hash_device_id
 from bplock.types import DeviceClass, EventKind, KeyClass, Modality, RawInputEvent
+
+_logger = logging.getLogger(__name__)
 
 DEFAULT_LINUX_LOCK_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("loginctl", "lock-session"),
@@ -233,6 +236,33 @@ class LinuxX11ScreenLocker:
         raise ScreenLockError(f"All Linux screen lock commands failed: {detail}")
 
 
+def _select_xi_events(xi, display: int, root: int) -> None:
+    """Register hierarchy events on XIAllDevices and raw input events on XIAllMasterDevices."""
+    hierarchy_mask_buf = (ctypes.c_ubyte * _XI_MASK_LEN)()
+    _xi_set_mask(hierarchy_mask_buf, _XI_HIERARCHY_CHANGED)
+
+    raw_mask_buf = (ctypes.c_ubyte * _XI_MASK_LEN)()
+    for evtype in (
+        _XI_RAW_KEY_PRESS,
+        _XI_RAW_KEY_RELEASE,
+        _XI_RAW_BUTTON_PRESS,
+        _XI_RAW_BUTTON_RELEASE,
+        _XI_RAW_MOTION,
+    ):
+        _xi_set_mask(raw_mask_buf, evtype)
+
+    masks = (XIEventMask * 2)()
+    masks[0].deviceid = _XI_ALL_DEVICES
+    masks[0].mask_len = _XI_MASK_LEN
+    masks[0].mask = ctypes.cast(hierarchy_mask_buf, ctypes.POINTER(ctypes.c_ubyte))
+    masks[1].deviceid = _XI_ALL_MASTER_DEVICES
+    masks[1].mask_len = _XI_MASK_LEN
+    masks[1].mask = ctypes.cast(raw_mask_buf, ctypes.POINTER(ctypes.c_ubyte))
+
+    if xi.XISelectEvents(display, root, masks, 2) != _SUCCESS:
+        raise RuntimeError("XISelectEvents failed for XInput2 event masks")
+
+
 def _configure_x11_signatures(x11: ctypes.CDLL, xi: ctypes.CDLL) -> None:
     x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
     x11.XOpenDisplay.restype = ctypes.c_void_p
@@ -260,6 +290,8 @@ def _configure_x11_signatures(x11: ctypes.CDLL, xi: ctypes.CDLL) -> None:
     x11.XFreeEventData.restype = None
     x11.XFlush.argtypes = [ctypes.c_void_p]
     x11.XFlush.restype = ctypes.c_int
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XSync.restype = ctypes.c_int
     x11.XkbKeycodeToKeysym.argtypes = [
         ctypes.c_void_p,
         ctypes.c_ubyte,
@@ -295,9 +327,15 @@ class LinuxX11InputCapture:
         self._session_xor = 0
         self._stop_event = threading.Event()
         self._ready_event = threading.Event()
-        self._start_error: BaseException | None = None
+        self._start_error: Exception | None = None
+        self._last_error: Exception | None = None
         self._thread: threading.Thread | None = None
         self._event_queue: queue.Queue[RawInputEvent] | None = None
+
+    @property
+    def last_error(self) -> Exception | None:
+        """Return the last exception captured inside the background X11 loop, if any."""
+        return self._last_error
 
     def start(self, event_queue: queue.Queue[RawInputEvent]) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -316,6 +354,7 @@ class LinuxX11InputCapture:
         self._stop_event.clear()
         self._ready_event.clear()
         self._start_error = None
+        self._last_error = None
 
         self._thread = threading.Thread(
             target=self._run_loop,
@@ -399,24 +438,8 @@ class LinuxX11InputCapture:
                 raise RuntimeError(f"XInput2 is unavailable (status={status}, version={major.value}.{minor.value})")
 
             root = x11.XDefaultRootWindow(display)
-            mask_buf = (ctypes.c_ubyte * _XI_MASK_LEN)()
-            for evtype in (
-                _XI_HIERARCHY_CHANGED,
-                _XI_RAW_KEY_PRESS,
-                _XI_RAW_KEY_RELEASE,
-                _XI_RAW_BUTTON_PRESS,
-                _XI_RAW_BUTTON_RELEASE,
-                _XI_RAW_MOTION,
-            ):
-                _xi_set_mask(mask_buf, evtype)
-
-            event_mask = XIEventMask()
-            event_mask.deviceid = _XI_ALL_MASTER_DEVICES
-            event_mask.mask_len = _XI_MASK_LEN
-            event_mask.mask = ctypes.cast(mask_buf, ctypes.POINTER(ctypes.c_ubyte))
-            if xi.XISelectEvents(display, root, ctypes.byref(event_mask), 1) != _SUCCESS:
-                raise RuntimeError("XISelectEvents failed for XInput2 raw events")
-            x11.XFlush(display)
+            _select_xi_events(xi, display, root)
+            x11.XSync(display, 0)
 
             device_map = self._query_device_map(xi, display)
             xfd = x11.XConnectionNumber(display)
@@ -448,10 +471,13 @@ class LinuxX11InputCapture:
                     select.select([xfd], [], [], 0.05)
                 except (OSError, ValueError):
                     break
-        except BaseException as exc:
+        except Exception as exc:
+            self._last_error = exc
             if not self._ready_event.is_set():
                 self._start_error = exc
                 self._ready_event.set()
+            else:
+                _logger.exception("Linux XInput2 capture loop failed")
         finally:
             if display:
                 x11.XCloseDisplay(display)
