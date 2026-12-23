@@ -496,13 +496,16 @@ class WindowsRawInputCapture:
         registered_class = False
 
         def wnd_proc(win_hwnd, msg, wparam, lparam):
+            nonlocal hwnd
             if msg == _WM_INPUT:
                 self._handle_wm_input(user32, device_cache, last_abs_pos, lparam)
                 return 0
             if msg == _WM_CLOSE:
+                hwnd = None
                 user32.DestroyWindow(win_hwnd)
                 return 0
             if msg == _WM_DESTROY:
+                hwnd = None
                 user32.PostQuitMessage(0)
                 return 0
             return user32.DefWindowProcW(win_hwnd, msg, wparam, lparam)
@@ -627,6 +630,8 @@ class WindowsRawInputCapture:
         if dw_type == _RIM_TYPEKEYBOARD:
             kbd = raw.data.keyboard
             vk = int(kbd.VKey)
+            if vk in (0, 0xFF):
+                return
             flags = int(kbd.Flags)
             make_code = int(kbd.MakeCode)
             is_e0 = 1 if (flags & _RI_KEY_E0) else 0

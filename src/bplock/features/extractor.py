@@ -1,5 +1,6 @@
 """Per-device timing-only window aggregator and feature extractor."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import math
 
@@ -176,7 +177,12 @@ class _KeyboardBuffer:
         self.event_count += 1
         self._advance_active_duration(t, gap_cap)
 
-    def to_window(self, window_seconds: float, min_events: int) -> FeatureWindow | None:
+    def to_window(
+        self,
+        window_seconds: float,
+        min_events: int,
+        to_wall_time: Callable[[float], float] | None = None,
+    ) -> FeatureWindow | None:
         if self.event_count < min_events:
             return None
 
@@ -200,8 +206,11 @@ class _KeyboardBuffer:
             _finite(modifier_ratio),
             _finite(nav_ratio),
         )
+        bucket_ts = (
+            to_wall_time(self.window_start) if to_wall_time is not None else self.window_start
+        )
         return FeatureWindow(
-            timestamp_bucket=int(math.floor(self.window_start / window_seconds)),
+            timestamp_bucket=int(math.floor(bucket_ts / window_seconds)),
             modality=Modality.KEYBOARD,
             device_id=self.device_id,
             device_class=self.device_class,
@@ -357,7 +366,12 @@ class _PointerBuffer:
             self.event_count += 1
             self._advance_active_duration(t, gap_cap)
 
-    def to_window(self, window_seconds: float, min_events: int) -> FeatureWindow | None:
+    def to_window(
+        self,
+        window_seconds: float,
+        min_events: int,
+        to_wall_time: Callable[[float], float] | None = None,
+    ) -> FeatureWindow | None:
         if self.event_count < min_events:
             return None
 
@@ -390,8 +404,11 @@ class _PointerBuffer:
             _finite(scroll_rate),
             _finite(move_event_rate),
         )
+        bucket_ts = (
+            to_wall_time(self.window_start) if to_wall_time is not None else self.window_start
+        )
         return FeatureWindow(
-            timestamp_bucket=int(math.floor(self.window_start / window_seconds)),
+            timestamp_bucket=int(math.floor(bucket_ts / window_seconds)),
             modality=Modality.POINTER,
             device_id=self.device_id,
             device_class=self.device_class,
@@ -409,6 +426,7 @@ class FeatureExtractor:
         idle_gap_cap_seconds: float = 5.0,
         min_keyboard_events: int = 12,
         min_pointer_events: int = 25,
+        to_wall_time: Callable[[float], float] | None = None,
     ) -> None:
         if not math.isfinite(window_seconds) or window_seconds <= 0.0:
             raise ValueError("window_seconds must be a finite positive number")
@@ -423,6 +441,7 @@ class FeatureExtractor:
         self.idle_gap_cap_seconds = idle_gap_cap_seconds
         self.min_keyboard_events = min_keyboard_events
         self.min_pointer_events = min_pointer_events
+        self._to_wall_time = to_wall_time
         self._buffers: dict[DeviceKey, _KeyboardBuffer | _PointerBuffer] = {}
 
     def _new_buffer(self, event: RawInputEvent) -> _KeyboardBuffer | _PointerBuffer:
@@ -446,7 +465,11 @@ class FeatureExtractor:
         buf = self._buffers.pop(key, None)
         if buf is None:
             return None
-        return buf.to_window(self.window_seconds, self._min_events_for(key.modality))
+        return buf.to_window(
+            self.window_seconds,
+            self._min_events_for(key.modality),
+            to_wall_time=self._to_wall_time,
+        )
 
     def push(self, event: RawInputEvent) -> list[FeatureWindow]:
         """Ingest one RawInputEvent and return any completed per-device FeatureWindows."""

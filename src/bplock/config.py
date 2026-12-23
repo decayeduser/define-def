@@ -7,6 +7,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import secrets
 import sys
+import tempfile
 
 from bplock.types import SensitivityPreset, SensitivityThresholds
 
@@ -64,20 +65,52 @@ class AppConfig:
     idle_gap_cap_seconds: float = 5.0
 
     def save(self, path: Path) -> None:
-        """Persist configuration as JSON with owner-only (0o600) permissions on POSIX."""
-        path.parent.mkdir(parents=True, exist_ok=True)
+        """Persist configuration atomically as JSON with owner-only permissions on POSIX."""
+        missing_parents: list[Path] = []
+        current = path.parent
+        while not current.exists():
+            missing_parents.append(current)
+            if current == current.parent:
+                break
+            current = current.parent
+
+        for directory in reversed(missing_parents):
+            directory.mkdir(exist_ok=True)
+            if os.name == "posix":
+                os.chmod(directory, 0o700)
+
         payload = asdict(self)
         payload["data_dir"] = str(self.data_dir)
         payload["sensitivity"] = self.sensitivity.value
         serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
-        if os.name == "posix":
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        handle = None
+        try:
+            try:
+                handle = os.fdopen(fd, "w", encoding="utf-8")
                 handle.write(serialized)
-            os.chmod(path, 0o600)
-        else:
-            path.write_text(serialized, encoding="utf-8")
+                handle.flush()
+                os.fsync(handle.fileno())
+            finally:
+                if handle is not None:
+                    handle.close()
+                else:
+                    os.close(fd)
+            if os.name == "posix":
+                os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     @classmethod
     def load(cls, path: Path) -> "AppConfig":

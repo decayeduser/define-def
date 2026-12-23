@@ -1,5 +1,6 @@
 """Tests for ProtectionStateMachine and ProtectionOrchestrator."""
 
+import math
 from pathlib import Path
 from queue import Queue
 
@@ -740,4 +741,322 @@ def test_orchestrator_clear_input_buffers_drains_event_queue(tmp_path: Path):
         assert orch.state == ProtectionState.WATCHING
     finally:
         orch.close()
+
+
+def test_set_dry_run_false_while_watching_keeps_transient_buffers(tmp_path: Path):
+    clock = FakeClock(t=1000.0)
+    mono = FakeClock(t=500.0)
+    cfg = AppConfig(
+        data_dir=tmp_path,
+        engine_id="stub",
+        fast_ml_min_windows=2,
+        pin_hash=hash_pin("1234"),
+    )
+    capture = DummyCapture()
+    adapter = PlatformAdapter("test", capture, RecordingLocker())
+    orch = ProtectionOrchestrator(
+        cfg,
+        adapter,
+        registry=_stub_registry(),
+        now_wall=clock,
+        now_monotonic=mono,
+    )
+    try:
+        for i in range(2):
+            orch.ingest_window(_win(Modality.KEYBOARD, "kb1", i, (0.1,)))
+            orch.ingest_window(_win(Modality.POINTER, "m1", i, (0.1,)))
+        orch.enable_live_lock()
+        orch.start()
+        assert capture.q is not None
+
+        orch.ingest_window(_win(Modality.KEYBOARD, "kb1", 40, (0.85,)))
+        capture.q.put_nowait(
+            RawInputEvent(
+                timestamp=500.0,
+                modality=Modality.KEYBOARD,
+                device_id="kb1",
+                device_class=DeviceClass.KEYBOARD,
+                kind=EventKind.KEY_DOWN,
+                ephemeral_key_token=1,
+            )
+        )
+        orch.step()
+
+        assert len(orch.extractor._buffers) == 1
+        assert 40 in orch._bucket_results
+        assert 40 in orch._bucket_pre_streaks
+        assert orch._last_scored_bucket == 40
+
+        assert orch.set_dry_run(False) is True
+        assert orch.state == ProtectionState.WATCHING
+        assert len(orch.extractor._buffers) == 1
+        assert 40 in orch._bucket_results
+        assert 40 in orch._bucket_pre_streaks
+        assert orch._last_scored_bucket == 40
+    finally:
+        orch.close()
+
+
+def test_orchestrator_wall_clock_buckets_match_between_windows_and_devices(tmp_path: Path):
+    wall_start = 1_700_000_000.0
+    mono_start = 500.0
+    clock = FakeClock(t=wall_start)
+    mono = FakeClock(t=mono_start)
+    cfg = AppConfig(
+        data_dir=tmp_path,
+        engine_id="stub",
+        fast_ml_min_windows=2,
+        window_seconds=15.0,
+        pin_hash=hash_pin("1234"),
+    )
+    capture = DummyCapture()
+    adapter = PlatformAdapter("test", capture, RecordingLocker())
+    orch = ProtectionOrchestrator(
+        cfg,
+        adapter,
+        registry=_stub_registry(),
+        now_wall=clock,
+        now_monotonic=mono,
+    )
+    try:
+        orch.start()
+        assert capture.q is not None
+
+        for i in range(14):
+            kind = EventKind.KEY_DOWN if i % 2 == 0 else EventKind.KEY_UP
+            capture.q.put_nowait(
+                RawInputEvent(
+                    timestamp=mono_start + i * 0.1,
+                    modality=Modality.KEYBOARD,
+                    device_id="kb1",
+                    device_class=DeviceClass.KEYBOARD,
+                    kind=kind,
+                    ephemeral_key_token=10 + (i // 2),
+                )
+            )
+        # Process initial events at wall_start so device approval records wall_start's bucket.
+        orch.step()
+        # Advance both clocks past one window boundary and flush via next event.
+        clock.advance(16.0)
+        mono.advance(16.0)
+        capture.q.put_nowait(
+            RawInputEvent(
+                timestamp=mono_start + 16.0,
+                modality=Modality.KEYBOARD,
+                device_id="kb1",
+                device_class=DeviceClass.KEYBOARD,
+                kind=EventKind.KEY_DOWN,
+                ephemeral_key_token=99,
+            )
+        )
+        orch.step()
+
+        expected_bucket = int(math.floor(wall_start / 15.0))
+        kb_key = DeviceKey(Modality.KEYBOARD, "kb1")
+        stored_windows = orch.archive.get_windows(kb_key)
+        assert len(stored_windows) == 1
+        assert stored_windows[0].timestamp_bucket == expected_bucket
+        devices = {DeviceKey(d.modality, d.device_id): d for d in orch.archive.list_devices()}
+        assert devices[kb_key].first_seen_bucket == expected_bucket
+
+        # Verify ApproveDevice path also uses the same wall-clock bucket domain.
+        orch.ingest_window(_win(Modality.KEYBOARD, "kb1", expected_bucket + 1, (0.1,)))
+        for i in range(2):
+            orch.ingest_window(_win(Modality.POINTER, "m1", expected_bucket + i, (0.1,)))
+        orch.enable_live_lock()
+        clock.t = 1_700_000_120.0
+        mono.t = 620.0
+        for idx in range(5):
+            capture.q.put_nowait(
+                RawInputEvent(
+                    timestamp=620.0 + idx * 0.1,
+                    modality=Modality.POINTER,
+                    device_id="new_mouse",
+                    device_class=DeviceClass.MOUSE,
+                    kind=EventKind.POINTER_MOVE,
+                    dx=1.0,
+                    dy=0.0,
+                )
+            )
+        orch.step()
+        assert orch.state == ProtectionState.NEW_DEVICE_PROMPT
+        orch.submit_new_device_pin("1234")
+        devices = {DeviceKey(d.modality, d.device_id): d for d in orch.archive.list_devices()}
+        assert devices[DeviceKey(Modality.POINTER, "new_mouse")].first_seen_bucket == int(
+            math.floor(1_700_000_120.0 / 15.0)
+        )
+    finally:
+        orch.close()
+
+
+def test_orchestrator_fused_safe_bucket_stages_only_individual_safe_windows(tmp_path: Path):
+    clock = FakeClock(t=150.0)
+    mono = FakeClock(t=150.0)
+    cfg = AppConfig(
+        data_dir=tmp_path,
+        engine_id="stub",
+        fast_ml_min_windows=2,
+        delayed_commit_seconds=300,
+        window_seconds=15.0,
+        sensitivity=SensitivityPreset.BALANCED,
+        pin_hash=hash_pin("1234"),
+    )
+    capture = DummyCapture()
+    adapter = PlatformAdapter("test", capture, RecordingLocker())
+    orch = ProtectionOrchestrator(
+        cfg,
+        adapter,
+        registry=_stub_registry(),
+        now_wall=clock,
+        now_monotonic=mono,
+    )
+    try:
+        for i in range(2):
+            orch.ingest_window(_win(Modality.KEYBOARD, "kb1", i, (0.1,)))
+            orch.ingest_window(_win(Modality.POINTER, "m1", i, (0.1,)))
+        orch.enable_live_lock()
+
+        # Batch path: scores 0.05 (kb1) and 0.70 (m1) -> fused mean 0.375 < 0.40 (t_safe).
+        # Only the 0.05 window must be staged.
+        group_actions = orch._score_bucket_entries(
+            [
+                (
+                    DetectionResult(0.05, 0.05, Modality.KEYBOARD, "kb1"),
+                    _win(Modality.KEYBOARD, "kb1", 10, (0.05,)),
+                ),
+                (
+                    DetectionResult(0.70, 0.70, Modality.POINTER, "m1"),
+                    _win(Modality.POINTER, "m1", 10, (0.70,)),
+                ),
+            ]
+        )
+        orch._dispatch_actions(group_actions)
+        staged = [a for a in group_actions if isinstance(a, StageSafeWindow)]
+        assert len(staged) == 1
+        assert staged[0].window.device_id == "kb1"
+        assert orch.commit_buffer.pending_count() == 1
+
+        # Sequential single-window path in the same bucket: 0.05 then 0.70 (fused 0.375 < 0.40).
+        a1 = orch.ingest_window(_win(Modality.KEYBOARD, "kb1", 11, (0.05,)))
+        a2 = orch.ingest_window(_win(Modality.POINTER, "m1", 11, (0.70,)))
+        assert [a.window.device_id for a in a1 if isinstance(a, StageSafeWindow)] == ["kb1"]
+        assert [a for a in a2 if isinstance(a, StageSafeWindow)] == []
+        assert orch.commit_buffer.pending_count() == 2
+    finally:
+        orch.close()
+
+
+def test_orchestrator_step_uses_approved_device_cache_without_sqlite_queries(
+    tmp_path: Path,
+    monkeypatch,
+):
+    clock = FakeClock(t=1000.0)
+    cfg = AppConfig(
+        data_dir=tmp_path,
+        engine_id="stub",
+        fast_ml_min_windows=2,
+        pin_hash=hash_pin("1234"),
+    )
+    capture = DummyCapture()
+    adapter = PlatformAdapter("test", capture, RecordingLocker())
+    orch = ProtectionOrchestrator(cfg, adapter, registry=_stub_registry(), now_wall=clock)
+    try:
+        for i in range(2):
+            orch.ingest_window(_win(Modality.KEYBOARD, "kb1", i, (0.1,)))
+            orch.ingest_window(_win(Modality.POINTER, "m1", i, (0.1,)))
+        orch.enable_live_lock()
+        orch.start()
+        assert capture.q is not None
+
+        # Approve an untrained device through NEW_DEVICE_PROMPT.
+        for idx in range(5):
+            capture.q.put_nowait(
+                RawInputEvent(
+                    timestamp=clock() + idx * 0.05,
+                    modality=Modality.POINTER,
+                    device_id="approved_usb",
+                    device_class=DeviceClass.MOUSE,
+                    kind=EventKind.POINTER_MOVE,
+                    dx=1.0,
+                    dy=0.0,
+                )
+            )
+        orch.step()
+        assert orch.state == ProtectionState.NEW_DEVICE_PROMPT
+        orch.submit_new_device_pin("1234")
+        assert orch.state == ProtectionState.WATCHING
+
+        calls = 0
+        real_is_approved = orch.archive.is_device_approved
+
+        def spy_is_approved(key: DeviceKey) -> bool:
+            nonlocal calls
+            calls += 1
+            return real_is_approved(key)
+
+        monkeypatch.setattr(orch.archive, "is_device_approved", spy_is_approved)
+        for idx in range(50):
+            capture.q.put_nowait(
+                RawInputEvent(
+                    timestamp=clock() + 10.0 + idx * 0.01,
+                    modality=Modality.POINTER,
+                    device_id="approved_usb",
+                    device_class=DeviceClass.MOUSE,
+                    kind=EventKind.POINTER_MOVE,
+                    dx=2.0,
+                    dy=0.0,
+                )
+            )
+        orch.step()
+        assert calls == 0
+        assert orch.state == ProtectionState.WATCHING
+    finally:
+        orch.close()
+
+    # Restart against the same DB: cache must be seeded from archive.list_devices().
+    capture2 = DummyCapture()
+    orch2 = ProtectionOrchestrator(
+        cfg,
+        PlatformAdapter("test", capture2, RecordingLocker()),
+        registry=_stub_registry(),
+        now_wall=clock,
+    )
+    try:
+        assert DeviceKey(Modality.POINTER, "approved_usb") in orch2._approved_devices
+        orch2.configure_pin(cfg.pin_hash)
+        orch2.start()
+        assert capture2.q is not None
+        calls2 = 0
+        real_is_approved2 = orch2.archive.is_device_approved
+
+        def spy_is_approved2(key: DeviceKey) -> bool:
+            nonlocal calls2
+            calls2 += 1
+            return real_is_approved2(key)
+
+        monkeypatch.setattr(orch2.archive, "is_device_approved", spy_is_approved2)
+        for idx in range(50):
+            capture2.q.put_nowait(
+                RawInputEvent(
+                    timestamp=clock() + 20.0 + idx * 0.01,
+                    modality=Modality.POINTER,
+                    device_id="approved_usb",
+                    device_class=DeviceClass.MOUSE,
+                    kind=EventKind.POINTER_MOVE,
+                    dx=2.0,
+                    dy=0.0,
+                )
+            )
+        orch2.step()
+        assert calls2 == 0
+    finally:
+        orch2.close()
+
+
+def test_pause_guest_rejects_non_finite_duration(tmp_path: Path):
+    clock = FakeClock(t=100.0)
+    sm = _armed_sm(clock, tmp_path)
+    for bad in (math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError):
+            sm.pause_guest(duration_seconds=bad, pin_verified=True)
 

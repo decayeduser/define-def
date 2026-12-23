@@ -2,11 +2,13 @@
 
 import argparse
 from collections import Counter
+import os
 from pathlib import Path
 import queue
 import secrets
 import signal
 import sys
+import tempfile
 import threading
 import time
 
@@ -17,6 +19,62 @@ from bplock.storage.archive import FeatureArchive
 from bplock.types import FeatureWindow, RawInputEvent
 
 _MAX_QUEUE_SIZE = 8192
+
+
+def _ensure_new_parent_dirs(parent: Path) -> None:
+    missing_parents: list[Path] = []
+    current = parent
+    while not current.exists():
+        missing_parents.append(current)
+        if current == current.parent:
+            break
+        current = current.parent
+
+    for directory in reversed(missing_parents):
+        directory.mkdir(exist_ok=True)
+        if os.name == "posix":
+            os.chmod(directory, 0o700)
+
+
+def _load_or_create_salt(db_path: Path) -> str:
+    salt_path = db_path.with_name(f"{db_path.name}.salt")
+    if salt_path.exists():
+        existing = salt_path.read_text(encoding="utf-8").strip()
+        if existing:
+            if os.name == "posix":
+                os.chmod(salt_path, 0o600)
+            return existing
+
+    _ensure_new_parent_dirs(salt_path.parent)
+    salt = secrets.token_hex(16)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=salt_path.parent,
+        prefix=f".{salt_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    handle = None
+    try:
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+            handle.write(f"{salt}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        finally:
+            if handle is not None:
+                handle.close()
+            else:
+                os.close(fd)
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, salt_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return salt
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -35,6 +93,13 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="PATH",
         help="SQLite FeatureArchive path (required with --record).",
+    )
+    parser.add_argument(
+        "--salt",
+        type=str,
+        default=None,
+        metavar="SALT",
+        help="Device-ID hashing salt (defaults to persisted <db>.salt sidecar for --record).",
     )
     parser.add_argument(
         "--test-lock",
@@ -81,8 +146,16 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--record must be > 0")
         if args.db is None:
             parser.error("--db is required when using --record")
+    if args.salt is not None and not args.salt.strip():
+        parser.error("--salt must be non-empty")
 
-    salt = secrets.token_hex(16)
+    if args.salt is not None:
+        salt = args.salt
+    elif args.db is not None:
+        salt = _load_or_create_salt(args.db)
+    else:
+        salt = secrets.token_hex(16)
+
     try:
         adapter = create_platform_adapter(salt)
     except NotImplementedError as exc:
@@ -105,7 +178,9 @@ def main(argv: list[str] | None = None) -> int:
         stop_event.set()
 
     event_queue: queue.Queue[RawInputEvent] = queue.Queue(maxsize=_MAX_QUEUE_SIZE)
-    extractor = FeatureExtractor()
+    extractor = FeatureExtractor(
+        to_wall_time=lambda mono_ts: time.time() + (mono_ts - time.monotonic()),
+    )
     archive = FeatureArchive(args.db)
     counts: Counter[tuple[str, str, str]] = Counter()
     started = False
@@ -128,16 +203,24 @@ def main(argv: list[str] | None = None) -> int:
 
         return 0
     finally:
-        if started:
-            adapter.capture.stop()
-        _drain_events(event_queue, extractor, archive, counts)
-        flushed = extractor.flush_all(time.monotonic())
-        if flushed:
-            archive.add_windows(flushed)
-            for window in flushed:
-                counts[(window.modality.value, window.device_id, window.device_class.value)] += 1
-        archive.close()
-        signal.signal(signal.SIGINT, prev_handler)
+        try:
+            try:
+                if started:
+                    adapter.capture.stop()
+            finally:
+                try:
+                    _drain_events(event_queue, extractor, archive, counts)
+                    flushed = extractor.flush_all(time.monotonic())
+                    if flushed:
+                        archive.add_windows(flushed)
+                        for window in flushed:
+                            counts[
+                                (window.modality.value, window.device_id, window.device_class.value)
+                            ] += 1
+                finally:
+                    archive.close()
+        finally:
+            signal.signal(signal.SIGINT, prev_handler)
 
         if counts:
             for (modality, device_id, device_class), count in sorted(counts.items()):

@@ -1,5 +1,9 @@
 import ctypes
+import math
+import os
 import queue
+import signal
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -649,3 +653,237 @@ def test_linux_run_loop_records_and_logs_post_start_error(caplog):
     assert isinstance(capture.last_error, RuntimeError)
     assert "x11 loop boom" in str(capture.last_error)
     assert "Linux XInput2 capture loop failed" in caplog.text
+
+
+def test_cli_record_persists_sidecar_salt_and_respects_salt_flag(tmp_path: Path, monkeypatch):
+    from bplock.security import hash_device_id
+
+    db_path = tmp_path / "multi.db"
+    seen_salts: list[str] = []
+
+    class DummyCapture:
+        def start(self, _q) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    class OkLocker:
+        def lock(self) -> None:
+            pass
+
+    def fake_factory(salt: str) -> PlatformAdapter:
+        seen_salts.append(salt)
+        return PlatformAdapter("test", DummyCapture(), OkLocker())
+
+    monkeypatch.setattr(cli_record, "create_platform_adapter", fake_factory)
+
+    assert cli_record.main(["--record", "0.02", "--db", str(db_path)]) == 0
+    assert cli_record.main(["--record", "0.02", "--db", str(db_path)]) == 0
+    assert len(seen_salts) == 2
+    assert seen_salts[0] == seen_salts[1]
+    assert hash_device_id("phys-dev-1", seen_salts[0]) == hash_device_id("phys-dev-1", seen_salts[1])
+
+    salt_path = db_path.with_name(f"{db_path.name}.salt")
+    assert salt_path.exists()
+    assert salt_path.read_text(encoding="utf-8").strip() == seen_salts[0]
+    if os.name == "posix":
+        assert stat.S_IMODE(salt_path.stat().st_mode) == 0o600
+
+    assert cli_record.main(["--record", "0.02", "--db", str(db_path), "--salt", "explicit-salt"]) == 0
+    assert seen_salts[2] == "explicit-salt"
+
+
+def test_cli_record_writes_wall_clock_timestamp_bucket(tmp_path: Path, monkeypatch):
+    from bplock.types import DeviceKey
+
+    db_path = tmp_path / "wall.db"
+    expected_wall_bucket = int(math.floor(time.time() / 15.0))
+
+    class FakeCapture:
+        def start(self, event_queue: queue.Queue[RawInputEvent]) -> None:
+            t0 = time.monotonic()
+            for i in range(14):
+                kind = EventKind.KEY_DOWN if i % 2 == 0 else EventKind.KEY_UP
+                event_queue.put_nowait(
+                    RawInputEvent(
+                        timestamp=t0 + i * 0.02,
+                        modality=Modality.KEYBOARD,
+                        device_id="wallkb01",
+                        device_class=DeviceClass.KEYBOARD,
+                        kind=kind,
+                        ephemeral_key_token=7 ^ (i // 2),
+                        key_class=KeyClass.CHARACTER,
+                    )
+                )
+
+        def stop(self) -> None:
+            pass
+
+    class OkLocker:
+        def lock(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        cli_record,
+        "create_platform_adapter",
+        lambda salt: PlatformAdapter("test", FakeCapture(), OkLocker()),
+    )
+
+    assert cli_record.main(["--record", "0.05", "--db", str(db_path)]) == 0
+    archive = FeatureArchive(db_path)
+    try:
+        windows = archive.get_windows(DeviceKey(Modality.KEYBOARD, "wallkb01"))
+        assert len(windows) == 1
+        assert abs(windows[0].timestamp_bucket - expected_wall_bucket) <= 1
+    finally:
+        archive.close()
+
+
+def test_cli_record_cleanup_runs_archive_close_and_restores_sigint_when_stop_raises(
+    tmp_path: Path,
+    monkeypatch,
+):
+    db_path = tmp_path / "cleanup.db"
+    closed: list[bool] = []
+    real_archive = cli_record.FeatureArchive
+
+    class TrackingArchive(real_archive):
+        def close(self) -> None:
+            closed.append(True)
+            super().close()
+
+    class RaisingStopCapture:
+        def start(self, _q) -> None:
+            pass
+
+        def stop(self) -> None:
+            raise RuntimeError("stop boom")
+
+    class OkLocker:
+        def lock(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli_record, "FeatureArchive", TrackingArchive)
+    monkeypatch.setattr(
+        cli_record,
+        "create_platform_adapter",
+        lambda salt: PlatformAdapter("test", RaisingStopCapture(), OkLocker()),
+    )
+
+    prev_handler = signal.getsignal(signal.SIGINT)
+    with pytest.raises(RuntimeError, match="stop boom"):
+        cli_record.main(["--record", "0.02", "--db", str(db_path)])
+
+    assert closed == [True]
+    assert signal.getsignal(signal.SIGINT) is prev_handler
+
+
+def test_windows_wm_close_destroys_window_at_most_once():
+    from bplock.platform.windows import _WM_CLOSE, _WM_DESTROY
+
+    destroy_calls: list[int] = []
+    capture = WindowsRawInputCapture("salt")
+
+    class FakeKernel32:
+        def GetModuleHandleW(self, _name):
+            return 1
+
+    class FakeUser32:
+        def __init__(self) -> None:
+            self._quit = False
+            self._sent_close = False
+
+        def RegisterClassExW(self, _wc):
+            return 1
+
+        def CreateWindowExW(self, *_args):
+            return 42
+
+        def RegisterRawInputDevices(self, _devices, _count, _size):
+            return 1
+
+        def GetMessageW(self, msg_ptr, *_args):
+            if self._quit:
+                return 0
+            if not self._sent_close:
+                self._sent_close = True
+                msg_ptr._obj.hwnd = 42
+                msg_ptr._obj.message = _WM_CLOSE
+                msg_ptr._obj.wParam = 0
+                msg_ptr._obj.lParam = 0
+                return 1
+            return 0
+
+        def TranslateMessage(self, _msg_ptr):
+            return 1
+
+        def DispatchMessageW(self, msg_ptr):
+            msg = msg_ptr._obj
+            assert capture._wndproc_ref is not None
+            return capture._wndproc_ref(msg.hwnd, msg.message, msg.wParam, msg.lParam)
+
+        def DestroyWindow(self, hwnd):
+            destroy_calls.append(int(hwnd))
+            assert capture._wndproc_ref is not None
+            capture._wndproc_ref(hwnd, _WM_DESTROY, 0, 0)
+            return 1
+
+        def PostQuitMessage(self, _code):
+            self._quit = True
+
+        def UnregisterClassW(self, _name, _hinst):
+            return 1
+
+    capture._run_loop(FakeUser32(), FakeKernel32())
+    assert destroy_calls == [42]
+
+
+def test_windows_ignores_synthetic_vk_zero_and_0xff():
+    capture = WindowsRawInputCapture("salt")
+    capture._session_xor = 0x13579
+    q: queue.Queue[RawInputEvent] = queue.Queue()
+    capture._event_queue = q
+    device_cache: dict[int, tuple[str, DeviceClass]] = {}
+    last_abs_pos: dict[str, tuple[int, int]] = {}
+    current = {"raw": None}
+
+    class FakeUser32:
+        def GetRawInputData(self, _hraw, _cmd, buf, size_ptr, _header_size):
+            raw = current["raw"]
+            sz = ctypes.sizeof(RAWINPUT)
+            if buf is None:
+                size_ptr._obj.value = sz
+                return 0
+            ctypes.memmove(buf, ctypes.byref(raw), sz)
+            size_ptr._obj.value = sz
+            return sz
+
+        def GetRawInputDeviceInfoW(self, _hdev, cmd, buf, size_ptr):
+            if cmd == _RIDI_DEVICEINFO:
+                info = RID_DEVICE_INFO()
+                info.cbSize = ctypes.sizeof(RID_DEVICE_INFO)
+                info.dwType = _RIM_TYPEKEYBOARD
+                ctypes.memmove(buf, ctypes.byref(info), ctypes.sizeof(RID_DEVICE_INFO))
+                return ctypes.sizeof(RID_DEVICE_INFO)
+            if cmd == _RIDI_DEVICENAME:
+                name = r"\\?\HID#VID_046D&PID_C31C"
+                if buf is None:
+                    size_ptr._obj.value = len(name) + 1
+                    return 0
+                buf.value = name
+                return len(name) + 1
+            return 0xFFFFFFFF
+
+    fake_user32 = FakeUser32()
+    for vk in (0, 0xFF):
+        for flags in (0, _RI_KEY_BREAK):
+            raw = RAWINPUT()
+            raw.header = RAWINPUTHEADER(_RIM_TYPEKEYBOARD, ctypes.sizeof(RAWINPUT), 10, 0)
+            raw.data.keyboard = RAWKEYBOARD(
+                MakeCode=0, Flags=flags, Reserved=0, VKey=vk, Message=0x0100, ExtraInformation=0
+            )
+            current["raw"] = raw
+            capture._handle_wm_input(fake_user32, device_cache, last_abs_pos, 123)
+
+    assert q.empty() is True

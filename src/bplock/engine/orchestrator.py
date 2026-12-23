@@ -2,11 +2,12 @@
 
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+import math
 import queue
 import threading
 import time
 
-from bplock.config import AppConfig
+from bplock.config import AppConfig, PRESET_THRESHOLDS
 from bplock.engine.state_machine import (
     ApproveDevice,
     ClearInputBuffers,
@@ -71,6 +72,7 @@ class ProtectionOrchestrator:
         *,
         registry: DetectorRegistry | None = None,
         now_wall: Callable[[], float] = time.time,
+        now_monotonic: Callable[[], float] = time.monotonic,
         on_action: Callable[[EngineAction], None] | None = None,
         max_queue_size: int = 8192,
     ) -> None:
@@ -83,6 +85,7 @@ class ProtectionOrchestrator:
         self.adapter = adapter
         self._registry = registry if registry is not None else default_registry()
         self._now_wall = now_wall
+        self._now_monotonic = now_monotonic
         self._on_action = on_action
         self._lock = threading.RLock()
 
@@ -90,6 +93,7 @@ class ProtectionOrchestrator:
         self.extractor = FeatureExtractor(
             window_seconds=config.window_seconds,
             idle_gap_cap_seconds=config.idle_gap_cap_seconds,
+            to_wall_time=self._mono_to_wall,
         )
         self.archive = FeatureArchive(
             config.data_dir / "features.db",
@@ -102,6 +106,11 @@ class ProtectionOrchestrator:
 
         self._event_queue: queue.Queue[RawInputEvent] = queue.Queue(maxsize=max_queue_size)
         self._detectors: dict[DeviceKey, BehaviorDetector] = {}
+        self._approved_devices: set[DeviceKey] = {
+            DeviceKey(rec.modality, rec.device_id)
+            for rec in self.archive.list_devices()
+            if rec.approved
+        }
         self._bucket_results: dict[int, dict[DeviceKey, DetectionResult]] = {}
         self._bucket_pre_streaks: dict[int, tuple[int, int]] = {}
         self._last_scored_bucket: int | None = None
@@ -147,6 +156,9 @@ class ProtectionOrchestrator:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
+
+    def _mono_to_wall(self, mono_ts: float) -> float:
+        return self._now_wall() + (mono_ts - self._now_monotonic())
 
     def _drain_and_drop_queue(self) -> None:
         while True:
@@ -221,13 +233,14 @@ class ProtectionOrchestrator:
             self._drain_and_drop_queue()
             self._clear_transient_buffers()
         elif isinstance(action, ApproveDevice):
-            now_bucket = int(self._now_wall() // self.config.window_seconds)
+            now_bucket = int(math.floor(self._now_wall() / self.config.window_seconds))
             self.archive.set_device_approved(
                 action.device_key,
                 action.device_class,
                 True,
                 now_bucket=now_bucket,
             )
+            self._approved_devices.add(action.device_key)
 
     def _notify_observers(self, actions: Sequence[EngineAction]) -> None:
         if self._on_action is None:
@@ -296,15 +309,21 @@ class ProtectionOrchestrator:
             self.state_machine.restore_streaks(self._bucket_pre_streaks[bucket])
 
         self._last_scored_bucket = bucket
+        thresholds = PRESET_THRESHOLDS[self.config.sensitivity]
         group_actions = self.state_machine.on_window_scored(
             fused_result,
             scored[-1][1],
             dual_modality=dual_modality,
         )
-        # Stage every device window when the fused bucket is safe, not just the last window.
-        if len(scored) > 1 and any(isinstance(a, StageSafeWindow) for a in group_actions):
+        # Stage only individual windows that are themselves below t_safe when the fused bucket is safe.
+        if any(isinstance(a, StageSafeWindow) for a in group_actions):
             other_actions = [a for a in group_actions if not isinstance(a, StageSafeWindow)]
-            return other_actions + [StageSafeWindow(window) for _, window in scored]
+            safe_stages = [
+                StageSafeWindow(window)
+                for result, window in scored
+                if result.score < thresholds.t_safe
+            ]
+            return other_actions + safe_stages
         return group_actions
 
     def _score_single_window(self, window: FeatureWindow) -> list[EngineAction]:
@@ -319,6 +338,7 @@ class ProtectionOrchestrator:
                 True,
                 now_bucket=window.timestamp_bucket,
             )
+            self._approved_devices.add(key)
             self.archive.add_windows([window])
             return self._check_learning_readiness()
 
@@ -339,7 +359,7 @@ class ProtectionOrchestrator:
                     self._fit_device_detector(key)
                 return actions
 
-            if self.archive.is_device_approved(key):
+            if key in self._approved_devices:
                 self.archive.add_windows([window])
                 if self.archive.count_windows(key) >= self.config.fast_ml_min_windows:
                     self._fit_device_detector(key)
@@ -404,7 +424,7 @@ class ProtectionOrchestrator:
                 state = self.state_machine.state
                 key = DeviceKey(event.modality, event.device_id)
                 if state in (ProtectionState.LEARNING, ProtectionState.DRY_RUN_WATCHING):
-                    if key not in self._detectors and not self.archive.is_device_approved(key):
+                    if key not in self._detectors and key not in self._approved_devices:
                         immediate_actions = self.state_machine.on_untrained_device_activity(
                             key,
                             event.device_class,
@@ -412,7 +432,7 @@ class ProtectionOrchestrator:
                         )
                     flushed_windows.extend(self.extractor.push(event))
                 elif state == ProtectionState.WATCHING:
-                    if key not in self._detectors and not self.archive.is_device_approved(key):
+                    if key not in self._detectors and key not in self._approved_devices:
                         immediate_actions = self.state_machine.on_untrained_device_activity(
                             key,
                             event.device_class,
@@ -517,8 +537,9 @@ class ProtectionOrchestrator:
     def set_dry_run(self, enabled: bool, pin: str | None = None) -> bool:
         """Toggle Dry-Run mode; disarming back to Dry-Run requires the owner's PIN."""
         with self._lock:
+            prev_state = self.state_machine.state
             verified = self._verify_owner_pin(pin) if enabled else False
             changed = self.state_machine.set_dry_run(enabled, pin_verified=verified)
-            if changed:
+            if changed and self.state_machine.state != prev_state:
                 self._clear_transient_buffers()
             return changed

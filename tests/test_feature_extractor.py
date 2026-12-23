@@ -284,3 +284,23 @@ def test_keyboard_sleep_gap_does_not_corrupt_hold_or_flight_times():
     assert math.isclose(kf["dd_flight_median"], 0.30, abs_tol=1e-6)
     assert math.isclose(kf["ud_flight_median"], 0.20, abs_tol=1e-6)
     assert all(math.isfinite(v) for v in kf.values())
+
+
+def test_to_wall_time_converts_bucket_only_while_keeping_monotonic_deltas():
+    wall_offset = 1_700_000_000.0
+    ex = FeatureExtractor(
+        window_seconds=15.0,
+        min_keyboard_events=6,
+        to_wall_time=lambda mono_ts: mono_ts + wall_offset,
+    )
+    for i in range(6):
+        for ev in _kb_press_release(100.0 + i * 0.30, 0.10, token=i):
+            ex.push(ev)
+    windows = ex.flush_all(120.0)
+    assert len(windows) == 1
+    w = windows[0]
+    assert w.timestamp_bucket == int(math.floor((wall_offset + 100.0) / 15.0))
+    kf = dict(zip(KEYBOARD_FEATURE_NAMES, w.features, strict=True))
+    assert math.isclose(kf["hold_median"], 0.10, abs_tol=1e-6)
+    assert math.isclose(kf["dd_flight_median"], 0.30, abs_tol=1e-6)
+    assert math.isclose(kf["ud_flight_median"], 0.20, abs_tol=1e-6)

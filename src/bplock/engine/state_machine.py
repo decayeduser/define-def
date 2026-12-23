@@ -3,6 +3,7 @@
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+import math
 import time
 
 from bplock.config import AppConfig, PRESET_THRESHOLDS
@@ -471,8 +472,10 @@ class ProtectionStateMachine:
         pin_verified: bool = False,
     ) -> list[EngineAction]:
         """Enter PIN-gated PAUSED_GUEST mode, optionally auto-resuming after duration_seconds."""
-        if duration_seconds is not None and duration_seconds <= 0.0:
-            raise ValueError("duration_seconds must be positive or None")
+        if duration_seconds is not None and (
+            not math.isfinite(duration_seconds) or duration_seconds <= 0.0
+        ):
+            raise ValueError("duration_seconds must be a finite positive number or None")
         if not pin_verified or self._state not in (
             ProtectionState.WATCHING,
             ProtectionState.COOLDOWN,

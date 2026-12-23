@@ -63,3 +63,36 @@ def test_app_config_json_round_trip(tmp_path: Path):
     assert loaded.sensitivity == SensitivityPreset.STRICT
     assert loaded.pin_hash == cfg.pin_hash
     assert loaded.cooldown_seconds == 600
+
+
+def test_app_config_save_creates_owner_only_dirs_and_replaces_atomically(tmp_path: Path, monkeypatch):
+    orig_tmp_mode = stat.S_IMODE(tmp_path.stat().st_mode)
+    path = tmp_path / "nested" / "sub" / "config.json"
+    cfg1 = AppConfig(data_dir=tmp_path, pin_hash=hash_pin("1111"), sensitivity=SensitivityPreset.RELAXED)
+    cfg1.save(path)
+    if os.name == "posix":
+        assert stat.S_IMODE(tmp_path.stat().st_mode) == orig_tmp_mode
+        assert stat.S_IMODE((tmp_path / "nested").stat().st_mode) == 0o700
+        assert stat.S_IMODE((tmp_path / "nested" / "sub").stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    replace_calls: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def spy_replace(src, dst):
+        replace_calls.append((Path(src), Path(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy_replace)
+    cfg2 = AppConfig(data_dir=tmp_path, pin_hash=hash_pin("2222"), sensitivity=SensitivityPreset.STRICT)
+    cfg2.save(path)
+
+    assert len(replace_calls) == 1
+    src, dst = replace_calls[0]
+    assert dst == path
+    assert src != path
+    assert src.parent == path.parent
+    assert list(path.parent.glob("*.tmp")) == []
+    loaded = AppConfig.load(path)
+    assert loaded.sensitivity == SensitivityPreset.STRICT
+    assert loaded.pin_hash == cfg2.pin_hash
