@@ -76,13 +76,13 @@ def test_linux_locker_falls_back_when_first_command_fails():
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
-        rc = 0 if cmd[0] == "cinnamon-screensaver-command" else 1
+        rc = 0 if cmd[0] == "gnome-screensaver-command" else 1
         return subprocess.CompletedProcess(cmd, rc)
 
     locker = LinuxX11ScreenLocker(runner=fake_run)
     locker.lock()
-    assert calls[0] == ["loginctl", "lock-session"]
-    assert calls[1] == ["cinnamon-screensaver-command", "-l"]
+    assert calls[0] == ["cinnamon-screensaver-command", "-l"]
+    assert calls[1] == ["gnome-screensaver-command", "-l"]
     assert len(calls) == 2
 
 
@@ -95,17 +95,17 @@ def test_linux_locker_tries_all_commands_in_priority_order():
         timeouts.append(kwargs.get("timeout"))
         if cmd[0] == "xdg-screensaver":
             raise subprocess.TimeoutExpired(cmd, timeout=5)
-        rc = 0 if cmd[0] == "dm-tool" else 1
+        rc = 0 if cmd[0] == "loginctl" else 1
         return subprocess.CompletedProcess(cmd, rc)
 
     locker = LinuxX11ScreenLocker(runner=fake_run)
     locker.lock()
     assert calls == [
-        ["loginctl", "lock-session"],
         ["cinnamon-screensaver-command", "-l"],
-        ["xdg-screensaver", "lock"],
         ["gnome-screensaver-command", "-l"],
+        ["xdg-screensaver", "lock"],
         ["dm-tool", "lock"],
+        ["loginctl", "lock-session"],
     ]
     assert all(t == 5 for t in timeouts)
 

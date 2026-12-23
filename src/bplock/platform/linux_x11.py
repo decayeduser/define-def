@@ -18,11 +18,11 @@ from bplock.types import DeviceClass, EventKind, KeyClass, Modality, RawInputEve
 _logger = logging.getLogger(__name__)
 
 DEFAULT_LINUX_LOCK_COMMANDS: tuple[tuple[str, ...], ...] = (
-    ("loginctl", "lock-session"),
     ("cinnamon-screensaver-command", "-l"),
-    ("xdg-screensaver", "lock"),
     ("gnome-screensaver-command", "-l"),
+    ("xdg-screensaver", "lock"),
     ("dm-tool", "lock"),
+    ("loginctl", "lock-session"),
 )
 _LOCK_TIMEOUT_SECONDS = 5
 
