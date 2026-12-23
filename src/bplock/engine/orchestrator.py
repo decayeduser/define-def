@@ -218,6 +218,7 @@ class ProtectionOrchestrator:
         elif isinstance(action, DiscardStagedWindows):
             self.commit_buffer.discard_all()
         elif isinstance(action, ClearInputBuffers):
+            self._drain_and_drop_queue()
             self._clear_transient_buffers()
         elif isinstance(action, ApproveDevice):
             now_bucket = int(self._now_wall() // self.config.window_seconds)
@@ -269,6 +270,43 @@ class ProtectionOrchestrator:
         self._notify_observers(dispatched)
         return dispatched
 
+    def _score_bucket_entries(
+        self,
+        scored: Sequence[tuple[DetectionResult, FeatureWindow]],
+    ) -> list[EngineAction]:
+        bucket = scored[0][1].timestamp_bucket
+        if self._last_scored_bucket is not None and bucket < self._last_scored_bucket:
+            # Ignore out-of-order late windows so streaks and _last_scored_bucket stay monotonic.
+            return []
+
+        if bucket not in self._bucket_pre_streaks:
+            self._bucket_pre_streaks[bucket] = self.state_machine.snapshot_streaks()
+
+        bucket_map = self._bucket_results.setdefault(bucket, {})
+        for result, window in scored:
+            bucket_map[DeviceKey(window.modality, window.device_id)] = result
+        self._prune_bucket_history(bucket)
+
+        fused_result, dual_modality = _fuse_bucket_results(
+            list(bucket_map.values()),
+            scored[-1][0],
+        )
+        if len(bucket_map) > 1 and self._last_scored_bucket == bucket:
+            # Replace provisional streak update from an earlier window in the same bucket.
+            self.state_machine.restore_streaks(self._bucket_pre_streaks[bucket])
+
+        self._last_scored_bucket = bucket
+        group_actions = self.state_machine.on_window_scored(
+            fused_result,
+            scored[-1][1],
+            dual_modality=dual_modality,
+        )
+        # Stage every device window when the fused bucket is safe, not just the last window.
+        if len(scored) > 1 and any(isinstance(a, StageSafeWindow) for a in group_actions):
+            other_actions = [a for a in group_actions if not isinstance(a, StageSafeWindow)]
+            return other_actions + [StageSafeWindow(window) for _, window in scored]
+        return group_actions
+
     def _score_single_window(self, window: FeatureWindow) -> list[EngineAction]:
         key = DeviceKey(window.modality, window.device_id)
         detector = self._detectors.get(key)
@@ -314,25 +352,7 @@ class ProtectionOrchestrator:
             )
 
         result = detector.score(window)
-        bucket = window.timestamp_bucket
-        if bucket not in self._bucket_pre_streaks:
-            self._bucket_pre_streaks[bucket] = self.state_machine.snapshot_streaks()
-
-        bucket_map = self._bucket_results.setdefault(bucket, {})
-        bucket_map[key] = result
-        self._prune_bucket_history(bucket)
-
-        fused_result, dual_modality = _fuse_bucket_results(list(bucket_map.values()), result)
-        if len(bucket_map) > 1 and self._last_scored_bucket == bucket:
-            # Replace provisional streak update from an earlier window in the same bucket.
-            self.state_machine.restore_streaks(self._bucket_pre_streaks[bucket])
-
-        self._last_scored_bucket = bucket
-        return self.state_machine.on_window_scored(
-            fused_result,
-            window,
-            dual_modality=dual_modality,
-        )
+        return self._score_bucket_entries([(result, window)])
 
     def _score_bucket_group(self, windows: Sequence[FeatureWindow]) -> list[EngineAction]:
         if len(windows) == 1:
@@ -358,30 +378,7 @@ class ProtectionOrchestrator:
         if not scored or state not in (ProtectionState.DRY_RUN_WATCHING, ProtectionState.WATCHING):
             return actions
 
-        bucket = scored[0][1].timestamp_bucket
-        if bucket not in self._bucket_pre_streaks:
-            self._bucket_pre_streaks[bucket] = self.state_machine.snapshot_streaks()
-
-        bucket_map = self._bucket_results.setdefault(bucket, {})
-        for result, window in scored:
-            bucket_map[DeviceKey(window.modality, window.device_id)] = result
-        self._prune_bucket_history(bucket)
-
-        fused_result, dual_modality = _fuse_bucket_results(
-            list(bucket_map.values()),
-            scored[-1][0],
-        )
-        if len(bucket_map) > 1 and self._last_scored_bucket == bucket:
-            self.state_machine.restore_streaks(self._bucket_pre_streaks[bucket])
-
-        self._last_scored_bucket = bucket
-        actions.extend(
-            self.state_machine.on_window_scored(
-                fused_result,
-                scored[-1][1],
-                dual_modality=dual_modality,
-            )
-        )
+        actions.extend(self._score_bucket_entries(scored))
         return actions
 
     def ingest_window(self, window: FeatureWindow) -> list[EngineAction]:

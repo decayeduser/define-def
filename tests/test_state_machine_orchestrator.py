@@ -478,3 +478,266 @@ def test_orchestrator_same_bucket_multi_device_does_not_double_count_streak(tmp_
     finally:
         orch.close()
 
+
+class _FeatureZeroScoreDetector:
+    """Test detector that returns window.features[0] directly as its calibrated score."""
+
+    engine_id = "stub"
+    display_name = "Stub"
+    min_windows_required = 2
+
+    def __init__(self, modality: Modality, device_id: str) -> None:
+        self.modality = modality
+        self.device_id = device_id
+
+    def fit(self, train_windows, val_windows) -> None:
+        del train_windows, val_windows
+
+    def score(self, window: FeatureWindow) -> DetectionResult:
+        return DetectionResult(
+            score=float(window.features[0]),
+            raw_score=float(window.features[0]),
+            modality=self.modality,
+            device_id=self.device_id,
+        )
+
+    def save(self, directory: Path) -> None:
+        del directory
+
+    @classmethod
+    def load(cls, directory: Path):
+        raise NotImplementedError(directory)
+
+
+def _stub_registry():
+    from bplock.ml.registry import DetectorRegistry
+
+    reg = DetectorRegistry()
+    reg.register("stub", _FeatureZeroScoreDetector)
+    return reg
+
+
+def test_orchestrator_step_stages_all_safe_windows_in_multi_window_bucket(tmp_path: Path):
+    clock = FakeClock(t=150.0)
+    cfg = AppConfig(
+        data_dir=tmp_path,
+        engine_id="stub",
+        fast_ml_min_windows=2,
+        delayed_commit_seconds=300,
+        window_seconds=15.0,
+        pin_hash=hash_pin("1234"),
+    )
+    capture = DummyCapture()
+    locker = RecordingLocker()
+    adapter = PlatformAdapter("test", capture, locker)
+    orch = ProtectionOrchestrator(
+        cfg,
+        adapter,
+        registry=_stub_registry(),
+        now_wall=clock,
+    )
+    try:
+        for i in range(2):
+            orch.ingest_window(_win(Modality.KEYBOARD, "kb1", i, (0.1,)))
+            orch.ingest_window(_win(Modality.POINTER, "m1", i, (0.1,)))
+        assert orch.state == ProtectionState.DRY_RUN_WATCHING
+        orch.enable_live_lock()
+        orch.start()
+        assert capture.q is not None
+
+        # Queue enough events in bucket 10 (t=150..164) and a flush event at t=165 for both devices.
+        base_t = 150.0
+        for idx in range(7):
+            capture.q.put_nowait(
+                RawInputEvent(
+                    timestamp=base_t + idx * 0.2,
+                    modality=Modality.KEYBOARD,
+                    device_id="kb1",
+                    device_class=DeviceClass.KEYBOARD,
+                    kind=EventKind.KEY_DOWN,
+                    ephemeral_key_token=idx,
+                )
+            )
+            capture.q.put_nowait(
+                RawInputEvent(
+                    timestamp=base_t + idx * 0.2 + 0.05,
+                    modality=Modality.KEYBOARD,
+                    device_id="kb1",
+                    device_class=DeviceClass.KEYBOARD,
+                    kind=EventKind.KEY_UP,
+                    ephemeral_key_token=idx,
+                )
+            )
+        for idx in range(26):
+            capture.q.put_nowait(
+                RawInputEvent(
+                    timestamp=base_t + idx * 0.1,
+                    modality=Modality.POINTER,
+                    device_id="m1",
+                    device_class=DeviceClass.MOUSE,
+                    kind=EventKind.POINTER_MOVE,
+                    dx=0.01,
+                    dy=0.0,
+                )
+            )
+        # Flush events at t=165.0 trigger both kb1 and m1 to emit bucket 10 in one step().
+        capture.q.put_nowait(
+            RawInputEvent(
+                timestamp=base_t + 15.0,
+                modality=Modality.KEYBOARD,
+                device_id="kb1",
+                device_class=DeviceClass.KEYBOARD,
+                kind=EventKind.KEY_DOWN,
+                ephemeral_key_token=99,
+            )
+        )
+        capture.q.put_nowait(
+            RawInputEvent(
+                timestamp=base_t + 15.0,
+                modality=Modality.POINTER,
+                device_id="m1",
+                device_class=DeviceClass.MOUSE,
+                kind=EventKind.POINTER_MOVE,
+                dx=0.01,
+                dy=0.0,
+            )
+        )
+
+        actions = orch.step()
+        staged = [a for a in actions if isinstance(a, StageSafeWindow)]
+        assert {DeviceKey(a.window.modality, a.window.device_id) for a in staged} == {
+            DeviceKey(Modality.KEYBOARD, "kb1"),
+            DeviceKey(Modality.POINTER, "m1"),
+        }
+        assert orch.commit_buffer.pending_count() == 2
+
+        clock.advance(301.0)
+        orch.step()
+        assert orch.archive.count_windows(DeviceKey(Modality.KEYBOARD, "kb1")) == 3
+        assert orch.archive.count_windows(DeviceKey(Modality.POINTER, "m1")) == 3
+    finally:
+        orch.close()
+
+
+def test_orchestrator_ignores_out_of_order_stale_bucket_without_double_count_or_reset(
+    tmp_path: Path,
+):
+    clock = FakeClock(t=1000.0)
+    cfg = AppConfig(
+        data_dir=tmp_path,
+        engine_id="stub",
+        fast_ml_min_windows=2,
+        cooldown_seconds=600,
+        pin_hash=hash_pin("1234"),
+    )
+    locker = RecordingLocker()
+    adapter = PlatformAdapter("test", DummyCapture(), locker)
+    orch = ProtectionOrchestrator(
+        cfg,
+        adapter,
+        registry=_stub_registry(),
+        now_wall=clock,
+    )
+    try:
+        for i in range(2):
+            orch.ingest_window(_win(Modality.KEYBOARD, "kb1", i, (0.1,)))
+            orch.ingest_window(_win(Modality.POINTER, "m1", i, (0.1,)))
+        orch.enable_live_lock()
+
+        # Subcase 1: late anomalous window for bucket 50 after bucket 51 must NOT double-count.
+        orch.ingest_window(_win(Modality.KEYBOARD, "kb1", 50, (0.99,)))
+        orch.ingest_window(_win(Modality.KEYBOARD, "kb1", 51, (0.99,)))
+        assert locker.calls == 0
+        assert orch.ingest_window(_win(Modality.POINTER, "m1", 50, (0.99,))) == []
+        assert locker.calls == 0
+        assert orch._last_scored_bucket == 51
+        orch.ingest_window(_win(Modality.KEYBOARD, "kb1", 52, (0.99,)))
+        assert locker.calls == 1
+        assert orch.state == ProtectionState.COOLDOWN
+
+        # Resume after cooldown.
+        clock.advance(601.0)
+        orch.step()
+        assert orch.state == ProtectionState.WATCHING
+
+        # Subcase 2: late safe window for bucket 60 after bucket 61 must NOT reset streak.
+        orch.ingest_window(_win(Modality.KEYBOARD, "kb1", 60, (0.99,)))
+        orch.ingest_window(_win(Modality.KEYBOARD, "kb1", 61, (0.99,)))
+        assert orch.ingest_window(_win(Modality.POINTER, "m1", 60, (0.05,))) == []
+        assert orch._last_scored_bucket == 61
+        orch.ingest_window(_win(Modality.KEYBOARD, "kb1", 62, (0.99,)))
+        assert locker.calls == 2
+        assert orch.state == ProtectionState.COOLDOWN
+    finally:
+        orch.close()
+
+
+def test_orchestrator_clear_input_buffers_drains_event_queue(tmp_path: Path):
+    clock = FakeClock(t=1000.0)
+    cfg = AppConfig(
+        data_dir=tmp_path,
+        engine_id="stub",
+        fast_ml_min_windows=2,
+        pin_hash=hash_pin("2580"),
+    )
+    capture = DummyCapture()
+    locker = RecordingLocker()
+    adapter = PlatformAdapter("test", capture, locker)
+    orch = ProtectionOrchestrator(
+        cfg,
+        adapter,
+        registry=_stub_registry(),
+        now_wall=clock,
+    )
+    try:
+        for i in range(2):
+            orch.ingest_window(_win(Modality.KEYBOARD, "kb1", i, (0.1,)))
+            orch.ingest_window(_win(Modality.POINTER, "m1", i, (0.1,)))
+        orch.enable_live_lock()
+        orch.start()
+        assert capture.q is not None
+
+        # Guest events queued during PAUSED_GUEST must be dropped on resume_from_guest().
+        orch.pause_guest("2580", duration_seconds=60.0)
+        for idx in range(6):
+            capture.q.put_nowait(
+                RawInputEvent(
+                    timestamp=clock() + idx * 0.1,
+                    modality=Modality.POINTER,
+                    device_id="guest_mouse",
+                    device_class=DeviceClass.MOUSE,
+                    kind=EventKind.POINTER_MOVE,
+                    dx=2.0,
+                    dy=0.0,
+                )
+            )
+        resume_actions = orch.resume_from_guest("2580")
+        assert any(isinstance(a, ClearInputBuffers) for a in resume_actions)
+        assert capture.q.empty() is True
+        assert orch.step() == []
+        assert orch.state == ProtectionState.WATCHING
+
+        # Pre-challenge events queued during CHALLENGE_POPUP must be dropped on valid PIN.
+        orch.ingest_window(_win(Modality.KEYBOARD, "kb1", 20, (0.85,)))
+        orch.ingest_window(_win(Modality.KEYBOARD, "kb1", 21, (0.85,)))
+        assert orch.state == ProtectionState.CHALLENGE_POPUP
+        for idx in range(6):
+            capture.q.put_nowait(
+                RawInputEvent(
+                    timestamp=clock() + idx * 0.1,
+                    modality=Modality.POINTER,
+                    device_id="outsider_mouse",
+                    device_class=DeviceClass.MOUSE,
+                    kind=EventKind.POINTER_MOVE,
+                    dx=3.0,
+                    dy=0.0,
+                )
+            )
+        challenge_actions = orch.submit_challenge_pin("2580")
+        assert any(isinstance(a, ClearInputBuffers) for a in challenge_actions)
+        assert capture.q.empty() is True
+        assert orch.step() == []
+        assert orch.state == ProtectionState.WATCHING
+    finally:
+        orch.close()
+
